@@ -1471,23 +1471,11 @@ onMounted(fetchBootstrap)
           <button class="button secondary compact-btn" type="button" @click="selectTab('signals')">View open trades</button>
         </section>
 
-    <section v-show="tab === 'dashboard'" class="hero-panel">
-      <div class="stats-grid">
-        <article class="card stat-card">
-          <div class="stat-label">Possible trades found</div>
-          <div class="stat-value">{{ stats.signal_count || 0 }}</div>
-        </article>
-        <article class="card stat-card">
-          <div class="stat-label">Trades currently open</div>
-          <div class="stat-value">{{ stats.open_positions || 0 }}</div>
-        </article>
-        <article class="card stat-card">
-          <div class="stat-label">Money currently in trades</div>
-          <div class="stat-value stat-value-sm">{{ portfolioExposureLabel }}</div>
-        </article>
-        <article v-if="brokerName === 'deriv'" class="card stat-card broker-balance-card">
-          <div class="stat-label-row">
-            <span class="stat-label">Deriv account balance</span>
+    <section v-show="tab === 'dashboard'" class="dashboard-stack">
+      <div class="kpi-strip">
+        <article v-if="brokerName === 'deriv'" class="card kpi-card">
+          <div class="kpi-head">
+            <span class="stat-label">Deriv Balance</span>
             <span
               v-if="activeBrokerAccountType"
               class="account-type-badge"
@@ -1496,87 +1484,99 @@ onMounted(fetchBootstrap)
               {{ activeBrokerAccountType.toUpperCase() }}
             </span>
           </div>
-          <div class="stat-value stat-value-sm">{{ brokerBalanceLabel }}</div>
-          <small class="broker-balance-meta">
-            <span>Account: <strong>{{ activeBrokerAccountId || 'Not connected' }}</strong></span>
-            <span>API: {{ brokerApiStatusLabel }} · {{ brokerSyncStatusLabel }}</span>
-            <span v-if="brokerLastSyncedAt">Synced {{ friendlyDateTime(brokerLastSyncedAt) }} ({{ brokerUpdateSourceLabel }})</span>
-          </small>
-          <div v-if="brokerModeMismatch" class="status-banner error compact-banner">
-            Configured mode is <strong>{{ configuredDerivMode }}</strong>, but last synced account is
-            <strong>{{ activeBrokerAccountId }} ({{ activeBrokerAccountType }})</strong>. Refresh or test connection.
-          </div>
-          <div v-else-if="brokerSync?.last_error" class="status-banner error compact-banner">
-            {{ brokerSync.last_error }}
-          </div>
-          <div class="stat-card-actions">
+          <div class="kpi-value">{{ brokerBalanceLabel }}</div>
+          <div class="kpi-foot">
+            <span>{{ activeBrokerAccountId || 'Not connected' }} · {{ brokerSyncStatusLabel }}</span>
             <button
-              class="button secondary compact-button"
+              class="link-btn"
               type="button"
               :disabled="busy || !derivTokenSaved"
               @click="refreshBrokerBalance"
             >
-              Refresh balance
+              Refresh
             </button>
           </div>
+          <div v-if="brokerModeMismatch" class="status-banner error compact-banner" style="margin-top: 8px;">
+            Mode mismatch: configured <strong>{{ configuredDerivMode }}</strong>, synced <strong>{{ activeBrokerAccountType }}</strong>.
+          </div>
+          <div v-else-if="brokerSync?.last_error" class="status-banner error compact-banner" style="margin-top: 8px;">
+            {{ brokerSync.last_error }}
+          </div>
         </article>
-        <article class="card stat-card">
-          <div class="stat-label">Practice (paper) value</div>
-          <div class="stat-value stat-value-sm">{{ paperEquityLabel }}</div>
-          <small>
-            Started {{ formatCurrency(stats.paper_starting_balance || 0) }} ·
-            closed {{ formatCurrency(stats.paper_realized_pnl || 0) }} ·
-            open {{ formatCurrency(stats.paper_unrealized_pnl || 0) }}
-          </small>
+
+        <article class="card kpi-card">
+          <div class="kpi-head">
+            <span class="stat-label">Today’s Net (SAST)</span>
+            <span class="kpi-tag" :class="todayResults.net > 0 ? 'up' : todayResults.net < 0 ? 'down' : ''">
+              {{ todayResults.wins }}W / {{ todayResults.losses }}L
+            </span>
+          </div>
+          <div class="kpi-value" :class="todayResults.net > 0 ? 'up' : todayResults.net < 0 ? 'down' : ''">
+            {{ todayResults.net > 0 ? '+' : todayResults.net < 0 ? '−' : '' }}{{ formatCurrency(Math.abs(todayResults.net)) }}
+          </div>
+          <div class="kpi-foot">
+            <span>Won +{{ formatCurrency(todayResults.gained) }} · Lost −{{ formatCurrency(todayResults.lost) }}</span>
+          </div>
         </article>
-        <article class="card stat-card">
-          <div class="stat-label">Portfolio change needed</div>
-          <div class="stat-value">{{ rebalanceDriftLabel }}</div>
+
+        <article class="card kpi-card">
+          <div class="kpi-head">
+            <span class="stat-label">Signals &amp; Open Trades</span>
+            <span class="kpi-tag">{{ stats.signal_count || 0 }} signals</span>
+          </div>
+          <div class="kpi-value">{{ stats.open_positions || 0 }} open</div>
+          <div class="kpi-foot">
+            <span>Exposure {{ portfolioExposureLabel }} · Drift {{ rebalanceDriftLabel }}</span>
+          </div>
         </article>
-        <article class="card stat-card">
-          <div class="stat-label">Strategy test results</div>
-          <div class="stat-value stat-value-sm">{{ passRateLabel }}</div>
+
+        <article class="card kpi-card">
+          <div class="kpi-head">
+            <span class="stat-label">Practice Equity</span>
+            <span class="kpi-tag">{{ passRateLabel }}</span>
+          </div>
+          <div class="kpi-value">{{ paperEquityLabel }}</div>
+          <div class="kpi-foot">
+            <span>Closed {{ formatCurrency(stats.paper_realized_pnl || 0) }} · Open {{ formatCurrency(stats.paper_unrealized_pnl || 0) }}</span>
+          </div>
         </article>
       </div>
 
-
-      <div class="actions">
-        <button class="button" :disabled="busy" @click="runBacktests">Test the strategy</button>
-        <button class="button secondary" :disabled="busy" @click="applyRebalance">
-          Apply suggested portfolio changes
-        </button>
-        <button class="button secondary" :disabled="busy" @click="scanMarket">Look for opportunities</button>
-        <button class="button secondary" :disabled="busy" @click="resetDemo">Start practice again</button>
+      <div class="quick-toolbar">
+        <button class="button" :disabled="busy" @click="selectTab('backtest')">Open Backtester</button>
+        <button class="button secondary" :disabled="busy" @click="scanMarket">Scan Markets</button>
+        <button class="button secondary" :disabled="busy" @click="applyRebalance">Apply Rebalance</button>
+        <button class="button secondary" :disabled="busy" @click="resetDemo">Reset Practice</button>
       </div>
 
       <div class="card section-card">
-        <div class="section-head">
-          <h2>Automatic trading</h2>
-          <p>
-            When switched on, the app looks for opportunities every {{ settingsForm.auto_scan_interval_seconds }} seconds
-            and follows your safety limits. You can stop it at any time.
-          </p>
+        <div class="section-head section-head-row">
+          <div>
+            <h2>Automatic Trading</h2>
+            <p>
+              Scans every {{ settingsForm.auto_scan_interval_seconds }}s using your saved risk limits and Guardian protections.
+            </p>
+          </div>
+          <div class="actions">
+            <button class="button" :disabled="busy || autoTrader.running || scanFailed" @click="startAuto('paper')">Start Practice</button>
+            <button class="button secondary" :disabled="busy || autoTrader.running || scanFailed" @click="startAuto('live')">Start Live</button>
+            <button class="button danger" :disabled="busy || !autoTrader.running" @click="stopAuto">Stop</button>
+            <button v-if="brokerName === 'deriv'" class="button secondary" :disabled="busy" @click="syncLivePositions" title="Recover any open Deriv contracts after a deploy">Sync Open</button>
+          </div>
         </div>
         <div class="section-body stack-list">
           <div class="item-row">
             <div class="item-title">
-              {{ autoTrader.running ? (scanFailed ? 'Waiting for current prices' : `Running (${autoTrader.mode})`) : 'Stopped' }}
+              Status:
+              <span class="status-pill-inline" :class="autoTrader.running ? 'running' : 'stopped'">
+                {{ autoTrader.running ? (scanFailed ? 'Waiting for prices' : `Running (${autoTrader.mode})`) : 'Stopped' }}
+              </span>
             </div>
-            <div class="actions">
-              <button class="button" :disabled="busy || autoTrader.running || scanFailed" @click="startAuto('paper')">Start practice automation</button>
-              <button class="button secondary" :disabled="busy || autoTrader.running || scanFailed" @click="startAuto('live')">Start real-money automation</button>
-              <button class="button secondary" :disabled="busy || !autoTrader.running" @click="stopAuto">Stop</button>
-            <button v-if="brokerName === 'deriv'" class="button secondary" :disabled="busy" @click="syncLivePositions" title="Recover any open Deriv contracts after a deploy">Sync open trades</button>
-            </div>
-          </div>
-          <div class="item-row">
-            <span>Today’s result: {{ formatCurrency(autoTrader.realized_pnl || 0) }}</span>
-            <span>{{ autoTrader.trades_today || 0 }} trades today · {{ (autoTrader.pending_live || []).length }} real-money trades waiting</span>
+            <span class="muted">{{ autoTrader.trades_today || 0 }} trades today · {{ (autoTrader.pending_live || []).length }} live open · Bot realized {{ formatCurrency(autoTrader.realized_pnl || 0) }}</span>
           </div>
           <div class="note">
             Practice size is a dollar notional, not currency units. A {{ formatCurrency(settingsForm.auto_paper_exposure) }}
             trade earns or loses about {{ formatCurrency(settingsForm.auto_paper_exposure * 0.001) }} for each 0.10% price move.
-            Trades currently close after {{ settingsForm.auto_hold_minutes }} minutes, so small moves create small results.
           </div>
           <div v-for="item in autoTrader.pending_live || []" :key="`pl-${item.ref}`" class="item-row">
             <div>
@@ -2367,14 +2367,14 @@ onMounted(fetchBootstrap)
         </article>
       </section>
 
-      <section class="tab-section">
+      <section class="tab-section trade-grid">
         <article v-show="tab === 'trade'" class="card section-card">
           <div class="section-head">
             <h2>Paper Trade Entry</h2>
             <p>Open paper positions against the symbols and prices you configured.</p>
           </div>
           <div class="section-body">
-            <div class="form-grid">
+            <div class="form-grid form-grid-2">
               <div class="field">
                 <label>Symbol</label>
                 <select v-model="tradeForm.symbol" class="select" @change="updateTradePrice">
@@ -2391,7 +2391,7 @@ onMounted(fetchBootstrap)
                 </select>
               </div>
               <div class="field">
-                <label>Exposure</label>
+                <label>Exposure ($)</label>
                 <input v-model.number="tradeForm.exposure" class="input" type="number" min="50" step="50" />
               </div>
               <div class="field">
@@ -2399,11 +2399,11 @@ onMounted(fetchBootstrap)
                 <input v-model.number="tradeForm.price" class="input" type="number" min="0.0001" step="0.0001" />
               </div>
             </div>
-            <div class="actions">
+            <div class="form-footer">
               <button class="button" :disabled="busy || !tradeForm.symbol" @click="openPaperTrade">Open Paper Trade</button>
-            </div>
-            <div v-if="!symbols.length" class="empty-state">
-              Add at least one symbol in Settings before opening a paper trade.
+              <span v-if="!symbols.length" class="form-footer-note">
+                Add at least one market in Settings first.
+              </span>
             </div>
           </div>
         </article>
@@ -2412,13 +2412,12 @@ onMounted(fetchBootstrap)
           <div class="section-head">
             <h2>Live Trade Entry</h2>
             <p v-if="brokerName === 'binance'">
-              Market BUY on {{ networkLabel }} sized by the stake in quote currency (e.g. USDT). Spot is buy-only; open
-              positions are sold by the auto-trader after the hold time or with "Sell now" on the dashboard.
+              Market BUY on {{ networkLabel }} sized by the stake in quote currency (e.g. USDT).
             </p>
-            <p v-else>Send an optional Deriv order using the saved broker settings and live defaults.</p>
+            <p v-else>Send an optional Deriv order using your saved broker settings and live defaults.</p>
           </div>
           <div class="section-body">
-            <div class="form-grid">
+            <div class="form-grid form-grid-2">
               <div class="field">
                 <label>Symbol</label>
                 <select v-model="liveTradeForm.symbol" class="select">
@@ -2457,13 +2456,13 @@ onMounted(fetchBootstrap)
                 </select>
               </div>
             </div>
-            <div class="actions">
+            <div class="form-footer">
               <button class="button" :disabled="busy || !liveTradeForm.symbol || !liveTradingReady" @click="submitLiveTrade">
                 Submit Live Trade
               </button>
-            </div>
-            <div class="empty-state">
-              Live trading remains opt-in. Save settings, enable live trading, and test the broker connection first.
+              <span class="form-footer-note">
+                Live trading is opt-in — enable it and verify connection in Settings first.
+              </span>
             </div>
             <div v-if="liveOrderResult" class="item-card">
               <div class="item-row">
@@ -2555,7 +2554,7 @@ onMounted(fetchBootstrap)
           </div>
         </article>
 
-        <article v-show="tab === 'trade'" class="card section-card">
+        <article v-show="tab === 'trade'" class="card section-card full-span-card">
           <div class="section-head">
             <h2>Rebalancing</h2>
             <p>Track drift versus target allocations and apply one-step corrective actions.</p>
