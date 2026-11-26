@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import Optional
 from uuid import uuid4
 
-from flask import Flask, Response, jsonify, render_template, request
+from flask import Flask, Response, g, jsonify, render_template, request
 from flask_cors import CORS
 
+from app.auth import AuthError, AuthManager, SESSION_COOKIE_NAME
 from app.deriv_service import (
     DEFAULT_REST_URL,
     DEFAULT_WS_URL,
@@ -73,22 +74,72 @@ def cors_origins() -> object:
     return list(DEFAULT_CORS_ORIGINS)
 
 
-CORS(app, resources={r"/api/*": {"origins": cors_origins()}})
+_CORS_ORIGINS = cors_origins()
+CORS(
+    app,
+    resources={r"/api/*": {"origins": _CORS_ORIGINS}},
+    supports_credentials=_CORS_ORIGINS != "*",
+)
 
-PUBLIC_API_PATHS = {"/api/health", "/api/public/signals", "/api/public/suggestions-page"}
+PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/public/signals",
+    "/api/public/suggestions-page",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/setup",
+    "/api/auth/logout",
+}
+
+
+def _extract_session_token() -> str:
+    auth_header = str(request.headers.get("Authorization") or "").strip()
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return str(request.cookies.get(SESSION_COOKIE_NAME) or "").strip()
+
+
+def _set_session_cookie(response: Response, token: str) -> Response:
+    is_secure = bool(request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https")
+    response.set_cookie(
+        SESSION_COOKIE_NAME,
+        token,
+        httponly=True,
+        samesite="Lax",
+        secure=is_secure,
+        path="/",
+    )
+    return response
 
 
 @app.before_request
 def require_api_key():
-    expected = os.getenv("COMMUNITY_API_KEY", "").strip()
-    if not expected or request.method == "OPTIONS":
+    if request.method == "OPTIONS":
         return None
     if not request.path.startswith("/api/") or request.path in PUBLIC_API_PATHS:
         return None
-    provided = request.headers.get("X-API-Key", "")
-    if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
-        return None
-    return jsonify({"error": "Missing or invalid API key. Send it in the X-API-Key header."}), 401
+
+    # 1. Check signed user session (cookie or Bearer token)
+    session_user = AUTH.verify_token(_extract_session_token())
+    g.auth_user = session_user
+
+    # 2. Check optional shared API key (for scripts/automation/backwards compatibility)
+    expected = os.getenv("COMMUNITY_API_KEY", "").strip()
+    if expected:
+        provided = request.headers.get("X-API-Key", "")
+        if hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return None
+        if session_user is not None:
+            return None
+        return jsonify({"error": "Missing or invalid API key. Send it in the X-API-Key header."}), 401
+
+    # 3. Enforce account login whenever an admin account or auth-required flag is active
+    if AUTH.is_enabled():
+        if session_user is not None:
+            return None
+        return jsonify({"error": "Authentication required. Please sign in.", "auth_required": True}), 401
+
+    return None
 
 
 DEFAULT_DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -131,6 +182,7 @@ def resolve_data_dir() -> Path:
 
 DATA_DIR = resolve_data_dir()
 STORE_PATH = DATA_DIR / "store.json"
+AUTH = AuthManager(DATA_DIR / "auth_users.json")
 
 DEFAULT_TARGET_ALLOCATIONS = {
     "FOREX": 0.40,
@@ -1791,6 +1843,91 @@ def normalize_settings(payload: dict, current: dict) -> dict:
 @app.get("/api/health")
 def health():
     return jsonify({"ok": True, "service": "fx-scalper-community", "broker_provider": "deriv"})
+
+
+@app.get("/api/auth/status")
+def auth_status():
+    user = AUTH.verify_token(_extract_session_token())
+    enabled = AUTH.is_enabled()
+    return jsonify(
+        {
+            "enabled": enabled,
+            "has_users": AUTH.has_users(),
+            "authenticated": bool(user) or not enabled,
+            "signed_in": bool(user),
+            "user": user,
+            "api_key_required": bool(os.getenv("COMMUNITY_API_KEY", "").strip()),
+        }
+    )
+
+
+@app.post("/api/auth/setup")
+def auth_setup():
+    payload = json_payload()
+    try:
+        result = AUTH.create_initial_user(payload.get("username", ""), payload.get("password", ""))
+    except AuthError as exc:
+        return error_response(str(exc), exc.status_code)
+    resp = jsonify(
+        {
+            "ok": True,
+            "message": "Admin account created and signed in.",
+            "user": {"username": result["username"], "role": result["role"]},
+            "token": result["token"],
+        }
+    )
+    return _set_session_cookie(resp, result["token"])
+
+
+@app.post("/api/auth/login")
+def auth_login():
+    payload = json_payload()
+    client_ip = str(request.headers.get("X-Forwarded-For") or request.remote_addr or "local").split(",")[0].strip()
+    try:
+        result = AUTH.authenticate(payload.get("username", ""), payload.get("password", ""), client_key=client_ip)
+    except AuthError as exc:
+        return error_response(str(exc), exc.status_code)
+    resp = jsonify(
+        {
+            "ok": True,
+            "message": "Signed in successfully.",
+            "user": {"username": result["username"], "role": result["role"]},
+            "token": result["token"],
+        }
+    )
+    return _set_session_cookie(resp, result["token"])
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    resp = jsonify({"ok": True, "message": "Signed out."})
+    resp.delete_cookie(SESSION_COOKIE_NAME, path="/")
+    return resp
+
+
+@app.post("/api/auth/password")
+def auth_change_password():
+    user = getattr(g, "auth_user", None) or AUTH.verify_token(_extract_session_token())
+    if not user:
+        return error_response("Sign in before changing your password.", 401)
+    payload = json_payload()
+    try:
+        result = AUTH.change_password(
+            user["username"],
+            payload.get("current_password", ""),
+            payload.get("new_password", ""),
+        )
+    except AuthError as exc:
+        return error_response(str(exc), exc.status_code)
+    resp = jsonify(
+        {
+            "ok": True,
+            "message": "Password updated. Other sessions have been signed out.",
+            "user": {"username": result["username"], "role": result["role"]},
+            "token": result["token"],
+        }
+    )
+    return _set_session_cookie(resp, result["token"])
 
 
 @app.get("/api/bootstrap")

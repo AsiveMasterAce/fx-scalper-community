@@ -9,11 +9,18 @@ TOKEN = "pat_super_secret_token_value"
 
 @pytest.fixture
 def client(monkeypatch):
+    from app.server import AUTH
+
     monkeypatch.delenv("COMMUNITY_API_KEY", raising=False)
+    monkeypatch.delenv("COMMUNITY_ADMIN_USERNAME", raising=False)
+    monkeypatch.delenv("COMMUNITY_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("COMMUNITY_AUTH_REQUIRED", raising=False)
+    AUTH.clear_for_tests()
     app.config.update(TESTING=True)
     with app.test_client() as test_client:
         test_client.post("/api/reset")
         yield test_client
+        AUTH.clear_for_tests()
 
 
 def test_config_and_bootstrap_never_return_the_token(client):
@@ -96,3 +103,63 @@ def test_cors_only_allows_local_dashboard_origins_by_default(client):
     assert allowed.headers.get("Access-Control-Allow-Origin") == "http://localhost:5173"
     blocked = client.get("/api/health", headers={"Origin": "https://evil.example"})
     assert "Access-Control-Allow-Origin" not in blocked.headers
+
+
+def test_account_setup_login_logout_and_password_change(client):
+    # Initially no users -> auth not yet enforced
+    status0 = client.get("/api/auth/status").get_json()
+    assert status0["enabled"] is False
+    assert status0["has_users"] is False
+
+    # Short password rejected
+    bad = client.post("/api/auth/setup", json={"username": "admin", "password": "123"})
+    assert bad.status_code == 400
+
+    # Create initial admin account -> returns signed token + sets HttpOnly cookie
+    setup = client.post("/api/auth/setup", json={"username": "trader1", "password": "StrongPassword123!"})
+    assert setup.status_code == 200
+    token1 = setup.get_json()["token"]
+    assert token1 and setup.get_json()["user"]["username"] == "trader1"
+
+    # Second setup attempt is blocked (strangers cannot register)
+    dup = client.post("/api/auth/setup", json={"username": "hacker", "password": "StrongPassword123!"})
+    assert dup.status_code == 409
+
+    # Logout clears cookie -> private APIs are now strictly 401 while /suggestions stays public
+    assert client.post("/api/auth/logout").status_code == 200
+    assert client.get("/api/bootstrap").status_code == 401
+    assert client.get("/api/bootstrap").get_json()["auth_required"] is True
+    assert client.get("/suggestions").status_code == 200
+    assert client.get("/api/public/signals").status_code == 200
+    assert client.get("/api/health").status_code == 200
+
+    # Wrong password rejected
+    assert client.post("/api/auth/login", json={"username": "trader1", "password": "wrong"}).status_code == 401
+
+    # Valid login unlocks private endpoints
+    login = client.post("/api/auth/login", json={"username": "trader1", "password": "StrongPassword123!"})
+    assert login.status_code == 200
+    assert client.get("/api/bootstrap").status_code == 200
+
+    # Changing password invalidates old tokens
+    chg = client.post(
+        "/api/auth/password",
+        json={"current_password": "StrongPassword123!", "new_password": "NewStrongPassword456!"},
+    )
+    assert chg.status_code == 200
+    new_token = chg.get_json()["token"]
+    client.post("/api/auth/logout")
+    assert client.get("/api/bootstrap", headers={"Authorization": f"Bearer {token1}"}).status_code == 401
+    assert client.get("/api/bootstrap", headers={"Authorization": f"Bearer {new_token}"}).status_code == 200
+
+
+def test_env_admin_locks_app_immediately_and_rate_limits_failures(client, monkeypatch):
+    monkeypatch.setenv("COMMUNITY_ADMIN_USERNAME", "owner")
+    monkeypatch.setenv("COMMUNITY_ADMIN_PASSWORD", "EnvSecretPass99!")
+
+    assert client.get("/api/bootstrap").status_code == 401
+    for _ in range(5):
+        resp = client.post("/api/auth/login", json={"username": "owner", "password": "bad"})
+        assert resp.status_code == 401
+    locked = client.post("/api/auth/login", json={"username": "owner", "password": "EnvSecretPass99!"})
+    assert locked.status_code == 429

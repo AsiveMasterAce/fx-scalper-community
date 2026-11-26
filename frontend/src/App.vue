@@ -19,11 +19,41 @@ const apiBaseUrl = (
 
 const api = axios.create({
   baseURL: apiBaseUrl,
+  withCredentials: true,
 })
 
 const API_KEY_STORAGE = 'fx-scalper-community-api-key'
+const AUTH_TOKEN_STORAGE = 'mg-auth-token'
+
+const authChecked = ref(false)
+const authState = reactive({
+  enabled: false,
+  has_users: false,
+  authenticated: true,
+  signed_in: false,
+  user: null,
+  api_key_required: false,
+})
+const authForm = reactive({
+  username: '',
+  password: '',
+  confirmPassword: '',
+})
+const authError = ref('')
+const authBusy = ref(false)
+const passwordForm = reactive({
+  current_password: '',
+  new_password: '',
+  confirm_password: '',
+})
+const passwordMessage = ref('')
+const passwordError = ref('')
 
 api.interceptors.request.use((config) => {
+  const token = window.localStorage.getItem(AUTH_TOKEN_STORAGE)
+  if (token) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
   const key = window.localStorage.getItem(API_KEY_STORAGE)
   if (key) {
     config.headers['X-API-Key'] = key
@@ -33,7 +63,19 @@ api.interceptors.request.use((config) => {
 
 api.interceptors.response.use(undefined, (error) => {
   const config = error?.config
-  if (error?.response?.status !== 401 || !config || config._apiKeyRetried) {
+  if (error?.response?.status !== 401 || !config) {
+    return Promise.reject(error)
+  }
+  if (error?.response?.data?.auth_required) {
+    window.localStorage.removeItem(AUTH_TOKEN_STORAGE)
+    authState.enabled = true
+    authState.has_users = true
+    authState.authenticated = false
+    authState.signed_in = false
+    authState.user = null
+    return Promise.reject(error)
+  }
+  if (config._apiKeyRetried || String(config.url || '').startsWith('auth/')) {
     return Promise.reject(error)
   }
   const key = window.prompt('This backend requires an API key (COMMUNITY_API_KEY). Enter it:')
@@ -1316,11 +1358,186 @@ async function resetDemo() {
   await runAction(() => api.post('reset'), 'Demo state reset.')
 }
 
-onMounted(fetchBootstrap)
+async function checkAuthStatus() {
+  try {
+    const { data } = await api.get('auth/status')
+    authState.enabled = Boolean(data.enabled)
+    authState.has_users = Boolean(data.has_users)
+    authState.authenticated = Boolean(data.authenticated)
+    authState.signed_in = Boolean(data.signed_in)
+    authState.user = data.user || null
+    authState.api_key_required = Boolean(data.api_key_required)
+  } catch {
+    authState.authenticated = true
+  } finally {
+    authChecked.value = true
+  }
+}
+
+async function submitLogin() {
+  authError.value = ''
+  authBusy.value = true
+  try {
+    const { data } = await api.post('auth/login', {
+      username: authForm.username,
+      password: authForm.password,
+    })
+    if (data.token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE, data.token)
+    }
+    authForm.password = ''
+    await checkAuthStatus()
+    await fetchBootstrap()
+    addToast(`Welcome back, ${data.user?.username || 'admin'}.`, 'success')
+  } catch (err) {
+    authError.value = extractError(err)
+  } finally {
+    authBusy.value = false
+  }
+}
+
+async function submitAccountSetup() {
+  authError.value = ''
+  if (authForm.password !== authForm.confirmPassword) {
+    authError.value = 'Passwords do not match.'
+    return
+  }
+  authBusy.value = true
+  try {
+    const { data } = await api.post('auth/setup', {
+      username: authForm.username,
+      password: authForm.password,
+    })
+    if (data.token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE, data.token)
+    }
+    authForm.username = ''
+    authForm.password = ''
+    authForm.confirmPassword = ''
+    await checkAuthStatus()
+    await fetchBootstrap()
+    addToast('Login protection enabled! You are now signed in.', 'success')
+  } catch (err) {
+    authError.value = extractError(err)
+  } finally {
+    authBusy.value = false
+  }
+}
+
+async function logout() {
+  try {
+    await api.post('auth/logout')
+  } catch {
+    // ignore logout network errors
+  }
+  window.localStorage.removeItem(AUTH_TOKEN_STORAGE)
+  await checkAuthStatus()
+  addToast('Signed out.', 'info')
+}
+
+async function submitPasswordChange() {
+  passwordError.value = ''
+  passwordMessage.value = ''
+  if (passwordForm.new_password !== passwordForm.confirm_password) {
+    passwordError.value = 'New passwords do not match.'
+    return
+  }
+  authBusy.value = true
+  try {
+    const { data } = await api.post('auth/password', {
+      current_password: passwordForm.current_password,
+      new_password: passwordForm.new_password,
+    })
+    if (data.token) {
+      window.localStorage.setItem(AUTH_TOKEN_STORAGE, data.token)
+    }
+    passwordForm.current_password = ''
+    passwordForm.new_password = ''
+    passwordForm.confirm_password = ''
+    passwordMessage.value = data.message || 'Password updated.'
+    addToast('Password updated.', 'success')
+  } catch (err) {
+    passwordError.value = extractError(err)
+  } finally {
+    authBusy.value = false
+  }
+}
+
+onMounted(async () => {
+  await checkAuthStatus()
+  if (authState.authenticated) {
+    await fetchBootstrap()
+  } else {
+    loading.value = false
+  }
+})
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'sidebar-open': sidebarOpen }">
+  <div v-if="authChecked && authState.enabled && !authState.authenticated" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="sidebar-logo" aria-hidden="true">MG</div>
+        <div>
+          <h1 class="auth-title">Market Guide</h1>
+          <p class="auth-sub">Sign in to access your trading console</p>
+        </div>
+      </div>
+
+      <div v-if="authError" class="status-banner error compact-banner" style="margin-bottom: 14px;">
+        {{ authError }}
+      </div>
+
+      <form class="auth-form" @submit.prevent="authState.has_users ? submitLogin() : submitAccountSetup()">
+        <div class="field">
+          <label for="auth-user">Username</label>
+          <input
+            id="auth-user"
+            v-model="authForm.username"
+            class="input"
+            type="text"
+            autocomplete="username"
+            placeholder="e.g. admin"
+            required
+          />
+        </div>
+        <div class="field">
+          <label for="auth-pass">Password</label>
+          <input
+            id="auth-pass"
+            v-model="authForm.password"
+            class="input"
+            type="password"
+            :autocomplete="authState.has_users ? 'current-password' : 'new-password'"
+            placeholder="Minimum 8 characters"
+            required
+          />
+        </div>
+        <div v-if="!authState.has_users" class="field">
+          <label for="auth-pass-confirm">Confirm Password</label>
+          <input
+            id="auth-pass-confirm"
+            v-model="authForm.confirmPassword"
+            class="input"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Repeat password"
+            required
+          />
+        </div>
+        <button class="button auth-submit" type="submit" :disabled="authBusy">
+          {{ authBusy ? 'Please wait…' : authState.has_users ? 'Sign In' : 'Create Admin Account' }}
+        </button>
+      </form>
+
+      <div class="auth-footer">
+        <span>Looking for read-only MT5 signals?</span>
+        <a href="/suggestions" target="_blank" rel="noopener">Open /suggestions →</a>
+      </div>
+    </div>
+  </div>
+
+  <div v-else class="app-shell" :class="{ 'sidebar-open': sidebarOpen }">
     <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false"></div>
 
     <aside class="app-sidebar" aria-label="Primary navigation">
@@ -1404,6 +1621,19 @@ onMounted(fetchBootstrap)
             <span>{{ bootstrapData.settings?.market_source || 'deriv' }}</span>
           </div>
         </div>
+
+        <div v-if="authState.signed_in && authState.user" class="sidebar-user-row">
+          <span class="sidebar-user-name">{{ authState.user.username }}</span>
+          <button class="sidebar-signout" type="button" @click="logout">Sign out</button>
+        </div>
+        <button
+          v-else-if="authChecked && !authState.has_users"
+          class="sidebar-setup-auth"
+          type="button"
+          @click="selectTab('settings')"
+        >
+          Enable Login Protection
+        </button>
       </div>
     </aside>
 
@@ -2362,6 +2592,77 @@ onMounted(fetchBootstrap)
             </div>
             <div class="empty-state">
               PAT tokens use the configured Deriv options-account flow. Legacy tokens use WebSocket authorize.
+            </div>
+          </div>
+        </article>
+
+        <article v-show="tab === 'settings'" class="card section-card full-span-card">
+          <div class="section-head section-head-row">
+            <div>
+              <h2>Account &amp; Login Security</h2>
+              <p v-if="authState.signed_in && authState.user">
+                Signed in as <strong>{{ authState.user.username }}</strong>. All dashboard &amp; trading endpoints are protected (<code>/suggestions</code> remains shareable).
+              </p>
+              <p v-else>
+                Create an admin login to require a username &amp; password before anyone can access your dashboard, settings, or trading bot.
+              </p>
+            </div>
+            <button v-if="authState.signed_in" class="button secondary" type="button" @click="logout">Sign Out</button>
+          </div>
+          <div class="section-body">
+            <div v-if="!authState.has_users">
+              <div v-if="authError" class="status-banner error compact-banner" style="margin-bottom: 14px;">{{ authError }}</div>
+              <form @submit.prevent="submitAccountSetup">
+                <div class="form-grid form-grid-3">
+                  <div class="field">
+                    <label>Admin Username</label>
+                    <input v-model="authForm.username" class="input" type="text" placeholder="e.g. admin" required />
+                  </div>
+                  <div class="field">
+                    <label>Password (min 8 chars)</label>
+                    <input v-model="authForm.password" class="input" type="password" placeholder="At least 8 characters" required />
+                  </div>
+                  <div class="field">
+                    <label>Confirm Password</label>
+                    <input v-model="authForm.confirmPassword" class="input" type="password" placeholder="Repeat password" required />
+                  </div>
+                </div>
+                <div class="form-footer">
+                  <button class="button" type="submit" :disabled="authBusy">
+                    {{ authBusy ? 'Creating…' : 'Create Admin Login & Lock App' }}
+                  </button>
+                  <span class="form-footer-note">
+                    Password is stored salted &amp; hashed (never plaintext).
+                  </span>
+                </div>
+              </form>
+            </div>
+
+            <div v-else-if="authState.signed_in">
+              <div v-if="passwordError" class="status-banner error compact-banner" style="margin-bottom: 14px;">{{ passwordError }}</div>
+              <div v-if="passwordMessage" class="status-banner success compact-banner" style="margin-bottom: 14px;">{{ passwordMessage }}</div>
+              <form @submit.prevent="submitPasswordChange">
+                <div class="form-grid form-grid-3">
+                  <div class="field">
+                    <label>Current Password</label>
+                    <input v-model="passwordForm.current_password" class="input" type="password" required />
+                  </div>
+                  <div class="field">
+                    <label>New Password (min 8 chars)</label>
+                    <input v-model="passwordForm.new_password" class="input" type="password" required />
+                  </div>
+                  <div class="field">
+                    <label>Confirm New Password</label>
+                    <input v-model="passwordForm.confirm_password" class="input" type="password" required />
+                  </div>
+                </div>
+                <div class="form-footer">
+                  <button class="button" type="submit" :disabled="authBusy">
+                    {{ authBusy ? 'Updating…' : 'Update Password' }}
+                  </button>
+                  <span class="form-footer-note">Updating your password signs out all other active sessions.</span>
+                </div>
+              </form>
             </div>
           </div>
         </article>
