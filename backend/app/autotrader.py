@@ -21,6 +21,7 @@ def default_auto_state() -> dict:
         "mode": "paper",
         "day": "",
         "realized_pnl": 0.0,
+        "peak_realized_pnl": 0.0,
         "trades_today": 0,
         "halted_reason": "",
         "started_at": None,
@@ -35,6 +36,7 @@ def default_auto_state() -> dict:
         "closed_trades": [],
         "flips_today": 0,
         "symbol_paused_until": {},
+        "symbol_loss_cooldown_until": {},
     }
 
 
@@ -53,6 +55,7 @@ def roll_day(auto: dict, now: datetime) -> dict:
             {
                 "day": today,
                 "realized_pnl": 0.0,
+                "peak_realized_pnl": 0.0,
                 "trades_today": 0,
                 "halted_reason": "",
                 "wins_today": 0,
@@ -69,12 +72,20 @@ def pending_stake(auto: dict) -> float:
 
 
 def limit_breached(auto: dict, settings: dict) -> str:
-    """Daily profit target / loss limit. Unsettled live stakes count as at risk."""
+    """Daily profit target, profit ratchet, or loss limit. Unsettled live stakes count as at risk."""
     realized = float(auto.get("realized_pnl") or 0.0)
+    peak_realized = max(realized, float(auto.get("peak_realized_pnl") or 0.0))
     target = float(settings.get("daily_profit_target") or 0.0)
     limit = float(settings.get("daily_loss_limit") or 0.0)
     if target > 0 and realized >= target:
         return f"Daily profit target reached ({realized:.2f} >= {target:.2f})."
+    if settings.get("daily_profit_ratchet_enabled", False):
+        arm = float(settings.get("daily_profit_ratchet_arm") or 0.0)
+        keep_pct = max(10.0, min(95.0, float(settings.get("daily_profit_ratchet_keep_pct") or 50.0)))
+        if arm > 0 and peak_realized >= arm:
+            floor = round(peak_realized * (keep_pct / 100.0), 2)
+            if realized <= floor:
+                return f"Daily profit ratchet locked gains ({realized:.2f} <= floor {floor:.2f} from peak {peak_realized:.2f})."
     if limit > 0 and pending_stake(auto) - realized >= limit:
         return f"Daily loss limit reached ({realized:.2f} realized, {pending_stake(auto):.2f} at risk)."
     return ""
@@ -118,19 +129,52 @@ def update_peak_profit(item: dict, unrealized_profit: Optional[float]) -> Option
     return item["peak_profit"]
 
 
+def recommended_server_stop_loss(item: dict, settings: dict) -> Optional[float]:
+    """Compute a strictly tighter (one-way) Deriv Multiplier server-side stop_loss amount in currency.
+
+    Returns a positive USD loss amount strictly smaller than item['server_stop_loss'] when
+    break-even lock has armed, or None if no update is needed. Never widens an existing stop loss.
+    """
+    if str(settings.get("deriv_contract_mode") or "rise_fall").strip().lower() != "multiplier":
+        return None
+    if not settings.get("active_exit_enabled", False):
+        return None
+    stake = _safe_float(item.get("stake") if item.get("stake") is not None else item.get("exposure"))
+    peak = _safe_float(item.get("peak_profit"))
+    if stake is None or stake <= 0 or peak is None:
+        return None
+    be_arm = float(settings.get("breakeven_arm_pct") or 0.0)
+    if be_arm <= 0:
+        return None
+    peak_pct = (peak / stake) * 100.0
+    if peak_pct < be_arm:
+        return None
+    # Tighten server-side SL to minimum allowed near-break-even (0.01) — strictly one-way tighter
+    target_sl = 0.01
+    current_sl = _safe_float(item.get("server_stop_loss"))
+    if current_sl is not None and current_sl <= target_sl:
+        return None
+    return target_sl
+
+
 def evaluate_early_exit(
     item: dict,
     status: dict,
     signal: Optional[dict],
     settings: dict,
+    *,
+    now: Optional[datetime] = None,
 ) -> Optional[str]:
     """Decide whether an open trade should exit early ("Human Eye" Trade Guardian).
 
     Supports:
+    - End-of-Session Auto-Flatten (closes Multipliers before daily close)
     - Hard Early Take-Profit (locks in target % of stake immediately)
     - Spike Grab (exits on a stretched/overextended impulse candle while green, before retest)
+    - Break-Even Lock (protects trade at 0% once peak_profit reaches breakeven_arm_pct)
     - Trailing Profit Lock (lets big runners ride, exits on first pullback from peak_profit)
     - Reversal Exit (exits early if the chart signal flips to the opposite direction)
+    - Structure-Break Early Cut (cuts losing trades early only when EMA + VWAP structure fails)
     - Hard Early Stop-Loss (cuts fast adverse moves before full -100% expiry loss)
     """
     if not settings.get("active_exit_enabled", False):
@@ -149,6 +193,17 @@ def evaluate_early_exit(
     peak_pct = ((peak / stake) * 100.0) if peak is not None else profit_pct
     role = str(item.get("role") or "").lower()
 
+    # 0. End-of-Session Auto-Flatten (prevents unattended overnight Multiplier exposure)
+    if (
+        settings.get("auto_flatten_before_close_enabled", False)
+        and str(settings.get("deriv_contract_mode") or "rise_fall").strip().lower() == "multiplier"
+        and now is not None
+    ):
+        now_utc = now.astimezone(timezone.utc)
+        close_hour = int(settings.get("market_close_hour_utc", 21)) % 24
+        if now_utc.hour == close_hour or (now_utc.hour == (close_hour - 1) % 24 and now_utc.minute >= 50):
+            return f"End-of-session auto-flatten before market close ({profit_pct:+.1f}%)"
+
     # 1. Hard Early Take-Profit (scalps use their quicker target when configured)
     if role == "scalp" and float(settings.get("scalp_take_profit_pct") or 0.0) > 0:
         tp_pct = float(settings.get("scalp_take_profit_pct") or 30.0)
@@ -159,7 +214,6 @@ def evaluate_early_exit(
         return f"{label} hit ({profit_pct:+.1f}% >= +{tp_pct:.1f}%)"
 
     # 2. Spike Grab: bank profit on a long stretched / overextended candle before it retests
-    # Anchor runners skip small spike grabs so they can ride the bigger trend via trailing lock.
     if role != "anchor" and settings.get("spike_grab_enabled", True) and signal:
         min_spike_pct = float(settings.get("spike_grab_min_profit_pct") or 25.0)
         stretched = str(signal.get("candle_quality") or "").lower() == "stretched"
@@ -181,6 +235,13 @@ def evaluate_early_exit(
                     f"{drawdown_from_peak:.1f}% to {profit_pct:+.1f}%)"
                 )
 
+    # 3b. Break-Even Lock: once peak hits breakeven_arm_pct, never let a winner turn into a loss
+    be_arm = float(settings.get("breakeven_arm_pct") or 0.0)
+    if be_arm > 0 and peak_pct >= be_arm:
+        item["breakeven_armed"] = True
+        if profit_pct <= 0.0:
+            return f"Break-even lock triggered (peaked {peak_pct:+.1f}%, protected at {profit_pct:+.1f}%)"
+
     # 4. Reversal Exit: chart flipped to the opposite side
     if settings.get("reversal_exit_enabled", True) and signal:
         side = str(item.get("side") or "").upper()
@@ -188,6 +249,20 @@ def evaluate_early_exit(
         opposite = (side == "BUY" and decision == "SELL") or (side == "SELL" and decision == "BUY")
         if opposite:
             return f"Chart reversed to {decision} while {side} ({profit_pct:+.1f}%)"
+
+    # 4b. Structure-Break Early Cut: cut losing trades early ONLY if both EMA & VWAP break against us
+    if settings.get("structure_exit_enabled", False) and signal and profit_pct <= -15.0:
+        side = str(item.get("side") or "").upper()
+        ema_fast = _safe_float(signal.get("ema_fast"))
+        ema_slow = _safe_float(signal.get("ema_slow"))
+        vwap_pos = str(signal.get("price_vs_vwap") or "").lower()
+        if ema_fast is not None and ema_slow is not None:
+            broken = (
+                (side == "BUY" and ema_fast < ema_slow and vwap_pos == "below")
+                or (side == "SELL" and ema_fast > ema_slow and vwap_pos == "above")
+            )
+            if broken:
+                return f"Trend structure broken while {side} ({profit_pct:+.1f}%) — cut early to protect stake"
 
     # 5. Hard Early Stop-Loss
     sl_pct = float(settings.get("early_stop_loss_pct") or 0.0)
@@ -339,6 +414,8 @@ def pick_entries(
     for row in market:
         if len(picks) >= room:
             break
+        if row.get("auto_trade") is False:
+            continue
         decision = row.get("decision")
         symbol = row["symbol"]
         if decision not in sides:
@@ -382,6 +459,9 @@ def record_close(auto: dict, settings: dict, *, symbol: str, side: str, pnl: obj
     """Book a closed/settled trade: daily P&L, win/loss counters, loss streak, cooldown, history."""
     pnl = round(float(pnl), 2)
     auto["realized_pnl"] = round(float(auto.get("realized_pnl") or 0.0) + pnl, 2)
+    auto["peak_realized_pnl"] = round(
+        max(float(auto.get("peak_realized_pnl") or 0.0), auto["realized_pnl"]), 2
+    )
     if pnl > 0:
         auto["wins_today"] = int(auto.get("wins_today") or 0) + 1
         auto["loss_streak"] = 0
@@ -391,6 +471,11 @@ def record_close(auto: dict, settings: dict, *, symbol: str, side: str, pnl: obj
         cooldown = float(settings.get("loss_cooldown_minutes") or 0)
         if cooldown > 0:
             auto["cooldown_until"] = iso(now + timedelta(minutes=cooldown))
+        sym_cd = float(settings.get("symbol_loss_cooldown_minutes") or 0)
+        if sym_cd > 0 and symbol:
+            sym_map = dict(auto.get("symbol_loss_cooldown_until") or {})
+            sym_map[symbol] = iso(now + timedelta(minutes=sym_cd))
+            auto["symbol_loss_cooldown_until"] = sym_map
     closed = list(auto.get("closed_trades") or [])
     closed.append({"closed_at": iso(now), "symbol": symbol, "side": side, "pnl": pnl, "mode": mode})
     auto["closed_trades"] = closed[-MAX_CLOSED_TRADES:]

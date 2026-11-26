@@ -103,6 +103,13 @@ const settingsForm = reactive({
   market_close_hour_utc: 21,
   deriv_contract_mode: 'rise_fall',
   deriv_multiplier: 100,
+  breakeven_arm_pct: 0,
+  symbol_loss_cooldown_minutes: 0,
+  structure_exit_enabled: false,
+  auto_flatten_before_close_enabled: false,
+  daily_profit_ratchet_enabled: false,
+  daily_profit_ratchet_arm: 0,
+  daily_profit_ratchet_keep_pct: 50,
   max_trades_per_day: 0,
   max_loss_streak: 0,
   loss_cooldown_minutes: 0,
@@ -155,24 +162,32 @@ const marketSnapshotsJson = ref('[]')
 const liveOrderResult = ref(null)
 
 const TABS = [
-  { id: 'dashboard', label: 'Home', icon: '⌂' },
-  { id: 'signals', label: 'Signals & trades', icon: '↗' },
-  { id: 'trade', label: 'Practice trade', icon: '▶' },
-  { id: 'journal', label: 'My activity', icon: '☷' },
-  { id: 'backtest', label: 'Test strategy', icon: '✓' },
-  { id: 'settings', label: 'Setup', icon: '⚙' },
+  { id: 'dashboard', label: 'Overview', group: 'Trading' },
+  { id: 'signals', label: 'Signals & Trades', group: 'Trading' },
+  { id: 'trade', label: 'Practice Trade', group: 'Trading' },
+  { id: 'backtest', label: 'Backtester', group: 'Intelligence' },
+  { id: 'analytics', label: 'Analytics', group: 'Intelligence' },
+  { id: 'journal', label: 'Activity & Logs', group: 'Intelligence' },
+  { id: 'settings', label: 'Settings', group: 'System' },
 ]
+const NAV_GROUPS = ['Trading', 'Intelligence', 'System']
+const sidebarOpen = ref(false)
 const TAB_HELP = {
-  dashboard: { title: 'Your starting point', text: 'See what the app is doing and whether anything needs your attention.', tip: 'New here? Use sample data, then visit Practice trade. No real money is used unless you deliberately enable live trading.' },
-  signals: { title: 'Suggestions and trades', text: 'Review current signals and recent trade activity without the rest of the dashboard.', tip: 'Use View when you want the full entry, stop-loss, take-profit, and cancellation guidance.' },
-  trade: { title: 'Practice without risking money', text: 'Try opening and closing a pretend trade so you can learn how the process works.', tip: 'A “buy” expects the price to rise. A “sell” expects it to fall. The amount at risk is shown before you continue.' },
-  journal: { title: 'Review what happened', text: 'See your previous practice and live trades in one place.', tip: 'Look for patterns over many trades. One win or loss does not tell you whether a strategy is reliable.' },
-  backtest: { title: 'Try the strategy on past data', text: 'Run a safe simulation to see how the strategy might have behaved before today.', tip: 'Past results are useful for learning, but they cannot predict or guarantee future results.' },
-  settings: { title: 'Choose how the app should work', text: 'Connect a data source, choose markets, and set safety limits.', tip: 'You can leave advanced options unchanged. The starter settings are designed for practice.' },
+  dashboard: { title: 'Overview', text: 'Live account state, active automation status, and market snapshot.' },
+  signals: { title: 'Signals & Trades', text: 'Qualified BUY/SELL setups, open positions, and daily P&L.' },
+  trade: { title: 'Practice Trade', text: 'Paper-trade entries and exits with zero capital at risk.' },
+  backtest: { title: 'Strategy Backtester', text: 'Simulate Deriv Multipliers or Rise/Fall over historical candles before depositing.' },
+  analytics: { title: 'Performance Analytics', text: 'Win rate, Profit Factor, per-market breakdown, and best SAST trading hours.' },
+  journal: { title: 'Activity & Logs', text: 'Audit log of every live settlement, Guardian exit, and bot decision.' },
+  settings: { title: 'Settings & Automation', text: 'Broker connection, Auto-Trade vs Watch-Only markets, Guardian rules, and limits.' },
 }
 const initialTab = window.location.hash.slice(1)
 const tab = ref(TABS.some((item) => item.id === initialTab) ? initialTab : 'dashboard')
-const currentTabHelp = computed(() => TAB_HELP[tab.value])
+const currentTabHelp = computed(() => TAB_HELP[tab.value] || TAB_HELP.dashboard)
+function selectTab(id) {
+  tab.value = id
+  sidebarOpen.value = false
+}
 const showPageHelp = ref(true)
 const showAdvancedTrading = ref(false)
 const expandedGuidance = ref(new Set())
@@ -396,7 +411,23 @@ const rebalancePlan = computed(() => bootstrapData.value.rebalance_plan || { act
 const symbols = computed(() => bootstrapData.value.symbols || [])
 const lastBacktest = computed(() => bootstrapData.value.last_backtest)
 const candleBacktest = computed(() => lastBacktest.value?.candle_backtest || null)
-const backtestOptions = ref({ horizon_bars: 5, candle_count: 1000, payout_pct: 0, fee_pct: null, use_guardian: true })
+const backtestOptions = ref({
+  contract_mode: 'multiplier',
+  multiplier: 100,
+  stake: 1,
+  spread_pct_of_stake: 3,
+  horizon_bars: 12,
+  candle_count: 1000,
+  payout_pct: 0,
+  fee_pct: null,
+  use_guardian: true,
+  compare_multipliers: false,
+})
+const analyticsData = computed(() => bootstrapData.value.analytics || {
+  trades: 0, wins: 0, losses: 0, win_rate: null, gained: 0, lost: 0, net: 0,
+  profit_factor: 0, avg_win: 0, avg_loss: 0, best_trade: 0, worst_trade: 0,
+  by_symbol: [], by_hour_sast: [], best_hour_sast: null, worst_hour_sast: null,
+})
 
 function formatRate(value) {
   return value === null || value === undefined ? '–' : `${(value * 100).toFixed(1)}%`
@@ -850,6 +881,13 @@ function syncFromBootstrap() {
   settingsForm.market_close_hour_utc = Number(settings.market_close_hour_utc ?? 21)
   settingsForm.deriv_contract_mode = settings.deriv_contract_mode || 'rise_fall'
   settingsForm.deriv_multiplier = Number(settings.deriv_multiplier ?? 100)
+  settingsForm.breakeven_arm_pct = Number(settings.breakeven_arm_pct ?? 0)
+  settingsForm.symbol_loss_cooldown_minutes = Number(settings.symbol_loss_cooldown_minutes ?? 0)
+  settingsForm.structure_exit_enabled = Boolean(settings.structure_exit_enabled)
+  settingsForm.auto_flatten_before_close_enabled = Boolean(settings.auto_flatten_before_close_enabled)
+  settingsForm.daily_profit_ratchet_enabled = Boolean(settings.daily_profit_ratchet_enabled)
+  settingsForm.daily_profit_ratchet_arm = Number(settings.daily_profit_ratchet_arm ?? 0)
+  settingsForm.daily_profit_ratchet_keep_pct = Number(settings.daily_profit_ratchet_keep_pct ?? 50)
   settingsForm.max_trades_per_day = Number(settings.max_trades_per_day || 0)
   settingsForm.max_loss_streak = Number(settings.max_loss_streak || 0)
   settingsForm.loss_cooldown_minutes = Number(settings.loss_cooldown_minutes || 0)
@@ -973,6 +1011,13 @@ function applyPreset(name) {
       active_exit_enabled: true,
       early_take_profit_pct: 0,
       early_stop_loss_pct: 40,
+      breakeven_arm_pct: 20,
+      structure_exit_enabled: true,
+      auto_flatten_before_close_enabled: true,
+      symbol_loss_cooldown_minutes: 15,
+      daily_profit_ratchet_enabled: true,
+      daily_profit_ratchet_arm: 3,
+      daily_profit_ratchet_keep_pct: 50,
       spike_grab_enabled: true,
       spike_grab_min_profit_pct: 45,
       trailing_profit_enabled: true,
@@ -1117,6 +1162,13 @@ async function saveSettings() {
         market_close_hour_utc: Number(settingsForm.market_close_hour_utc),
         deriv_contract_mode: settingsForm.deriv_contract_mode,
         deriv_multiplier: Number(settingsForm.deriv_multiplier),
+        breakeven_arm_pct: Number(settingsForm.breakeven_arm_pct),
+        symbol_loss_cooldown_minutes: Number(settingsForm.symbol_loss_cooldown_minutes),
+        structure_exit_enabled: settingsForm.structure_exit_enabled,
+        auto_flatten_before_close_enabled: settingsForm.auto_flatten_before_close_enabled,
+        daily_profit_ratchet_enabled: settingsForm.daily_profit_ratchet_enabled,
+        daily_profit_ratchet_arm: Number(settingsForm.daily_profit_ratchet_arm),
+        daily_profit_ratchet_keep_pct: Number(settingsForm.daily_profit_ratchet_keep_pct),
         max_trades_per_day: Number(settingsForm.max_trades_per_day),
         max_loss_streak: Number(settingsForm.max_loss_streak),
         loss_cooldown_minutes: Number(settingsForm.loss_cooldown_minutes),
@@ -1247,8 +1299,17 @@ async function applyRebalance() {
   await runAction(() => api.post('paper-trades/rebalance'), 'Rebalance actions applied.')
 }
 
-async function runBacktests() {
-  await runAction(() => api.post('backtests/run', backtestOptions.value), 'Backtests completed.')
+async function runBacktests(compare = false) {
+  const payload = { ...backtestOptions.value, compare_multipliers: Boolean(compare) }
+  if (compare) payload.contract_mode = 'multiplier'
+  await runAction(() => api.post('backtests/run', payload), compare ? 'Multiplier comparison completed.' : 'Backtest completed.')
+}
+
+async function applyRecommendedMultiplier(mult) {
+  settingsForm.deriv_contract_mode = 'multiplier'
+  settingsForm.deriv_multiplier = Number(mult)
+  backtestOptions.value.multiplier = Number(mult)
+  await saveSettings()
 }
 
 async function resetDemo() {
@@ -1259,115 +1320,156 @@ onMounted(fetchBootstrap)
 </script>
 
 <template>
-  <main class="page-shell">
-    <header class="topbar card">
-      <div class="brand">
-        <div class="eyebrow">Beginner-friendly practice</div>
-        <h1>Market Guide</h1>
-      </div>
-      <div class="status-pills" aria-live="polite">
-        <span class="pill" :class="{ 'pill-on': autoTrader.running && !scanFailed, 'pill-warn': autoTrader.running && scanFailed }">
-          Automatic trading: {{ autoTrader.running ? (scanFailed ? 'waiting for prices' : 'on') : 'off' }}
-        </span>
-        <span class="pill">Market information: {{ bootstrapData.settings?.market_source || 'Deriv' }}</span>
-        <span
-          class="pill"
-          :class="{
-            'pill-danger': binanceMainnet || (derivRealActive && !brokerModeMismatch),
-            'pill-warn': brokerModeMismatch,
-          }"
-        >
-          {{ networkLabel }}
-        </span>
-        <span
-          v-if="brokerName === 'deriv'"
-          class="pill"
-          :class="{
-            'pill-on': brokerSync?.sync_status === 'synced' && !brokerModeMismatch,
-            'pill-warn': brokerModeMismatch || brokerSync?.sync_status === 'stale' || brokerSync?.sync_status === 'error',
-          }"
-          :title="brokerLastSyncedAt ? `Last synced: ${friendlyDateTime(brokerLastSyncedAt)}` : 'Deriv balance synchronisation status'"
-        >
-          API: {{ brokerApiStatusLabel }} · Balance: {{ brokerSyncStatusLabel }}
-        </span>
-        <span class="pill" :class="{ 'pill-warn': stale }" :title="stale ? 'The latest update did not work' : 'Updates every 10 seconds'">
-          {{ stale ? 'Information may be out of date' : 'Information is up to date' }} · {{ lastUpdatedLabel }}
-        </span>
-      </div>
-      <div class="topbar-actions">
-        <button v-if="autoTrader.running" class="button danger" :disabled="busy" @click="stopAuto">Stop automatic trading</button>
-        <button class="button secondary" :disabled="busy" @click="loadDemo">Use sample data</button>
-        <button
-          class="button secondary icon-button"
-          type="button"
-          :aria-label="`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`"
-          @click="theme = theme === 'dark' ? 'light' : 'dark'"
-        >
-          {{ theme === 'dark' ? '☀' : '☾' }}
-        </button>
-      </div>
-    </header>
-    <nav class="tabs" aria-label="Main navigation">
-      <button
-        v-for="item in TABS"
-        :key="item.id"
-        class="tab"
-        :class="{ active: tab === item.id }"
-        type="button"
-        :aria-current="tab === item.id ? 'page' : undefined"
-        @click="tab = item.id"
-      >
-        <span class="tab-icon" aria-hidden="true">{{ item.icon }}</span>
-        <span>{{ item.label }}</span>
-      </button>
-    </nav>
+  <div class="app-shell" :class="{ 'sidebar-open': sidebarOpen }">
+    <div v-if="sidebarOpen" class="sidebar-backdrop" @click="sidebarOpen = false"></div>
 
-    <aside class="page-helper" aria-live="polite">
-      <div class="helper-heading">
+    <aside class="app-sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <div class="sidebar-logo" aria-hidden="true">MG</div>
         <div>
-          <span class="helper-kicker">You are here</span>
-          <h2>{{ currentTabHelp.title }}</h2>
+          <div class="sidebar-title">Market Guide</div>
+          <div class="sidebar-sub">Trading Console</div>
         </div>
-        <button class="helper-toggle" type="button" :aria-expanded="showPageHelp" @click="showPageHelp = !showPageHelp">
-          {{ showPageHelp ? 'Hide help' : 'Show help' }}
-        </button>
+        <button class="sidebar-close" type="button" aria-label="Close navigation" @click="sidebarOpen = false">×</button>
       </div>
-      <template v-if="showPageHelp">
-        <p>{{ currentTabHelp.text }}</p>
-        <div class="helper-tip"><strong>Helpful to know:</strong> {{ currentTabHelp.tip }}</div>
-      </template>
+
+      <nav class="sidebar-nav">
+        <div v-for="group in NAV_GROUPS" :key="group" class="sidebar-group">
+          <div class="sidebar-group-label">{{ group }}</div>
+          <button
+            v-for="item in TABS.filter((t) => t.group === group)"
+            :key="item.id"
+            type="button"
+            class="sidebar-link"
+            :class="{ active: tab === item.id }"
+            :aria-current="tab === item.id ? 'page' : undefined"
+            @click="selectTab(item.id)"
+          >
+            <svg v-if="item.id === 'dashboard'" class="nav-svg" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>
+            <svg v-else-if="item.id === 'signals'" class="nav-svg" viewBox="0 0 24 24"><polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/></svg>
+            <svg v-else-if="item.id === 'trade'" class="nav-svg" viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <svg v-else-if="item.id === 'backtest'" class="nav-svg" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+            <svg v-else-if="item.id === 'analytics'" class="nav-svg" viewBox="0 0 24 24"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+            <svg v-else-if="item.id === 'journal'" class="nav-svg" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <svg v-else class="nav-svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="sidebar-link-text">{{ item.label }}</span>
+            <span v-if="item.id === 'signals' && stats.signal_count" class="sidebar-badge">{{ stats.signal_count }}</span>
+          </button>
+          <a
+            v-if="group === 'Trading'"
+            href="/suggestions"
+            target="_blank"
+            rel="noopener"
+            class="sidebar-link sidebar-ext"
+          >
+            <svg class="nav-svg" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <span class="sidebar-link-text">MT5 Suggestions</span>
+          </a>
+        </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div v-if="brokerName === 'deriv'" class="sidebar-account">
+          <div class="sidebar-account-top">
+            <span class="sidebar-account-id">{{ activeBrokerAccountId || 'Not connected' }}</span>
+            <span
+              v-if="activeBrokerAccountType"
+              class="account-type-badge"
+              :class="activeBrokerAccountType === 'real' ? 'real' : 'demo'"
+            >
+              {{ activeBrokerAccountType.toUpperCase() }}
+            </span>
+          </div>
+          <div class="sidebar-account-balance">{{ brokerBalanceLabel }}</div>
+          <div class="sidebar-account-meta">
+            <span class="status-dot" :class="brokerSync?.sync_status === 'synced' && !brokerModeMismatch ? 'ok' : 'warn'"></span>
+            <span>{{ brokerApiStatusLabel }} · {{ brokerSyncStatusLabel }}</span>
+            <button
+              class="sidebar-refresh"
+              type="button"
+              :disabled="busy || !derivTokenSaved"
+              title="Refresh Deriv balance"
+              @click="refreshBrokerBalance"
+            >
+              ↻
+            </button>
+          </div>
+        </div>
+        <div v-else class="sidebar-account">
+          <div class="sidebar-account-top">
+            <span class="sidebar-account-id">{{ networkLabel }}</span>
+          </div>
+          <div class="sidebar-account-meta">
+            <span class="status-dot ok"></span>
+            <span>{{ bootstrapData.settings?.market_source || 'deriv' }}</span>
+          </div>
+        </div>
+      </div>
     </aside>
 
-    <section
-      v-if="tab === 'dashboard' || tab === 'trade'"
-      class="trade-status"
-      :class="{ 'trade-status-running': currentTrade }"
-      aria-live="polite"
-    >
-      <div class="trade-status-icon" aria-hidden="true">
-        <span v-if="currentTrade" class="status-pulse"></span>
-        <span v-else>✓</span>
-      </div>
-      <div class="trade-status-copy">
-        <span class="trade-status-label">Trade status</span>
-        <template v-if="currentTrade">
-          <h2>{{ currentTrade.kind }} is running</h2>
-          <p>
-            {{ currentTrade.symbol }} · {{ currentTrade.direction }}
-            <template v-if="currentTrade.amount !== undefined"> · {{ formatCurrency(currentTrade.amount) }}</template>
-            <template v-if="currentTrade.started"> · started {{ friendlyDateTime(currentTrade.started) }}</template>
-          </p>
-          <small v-if="openTradeCount > 1">You have {{ openTradeCount }} open trades in total.</small>
-        </template>
-        <template v-else>
-          <h2>No trade is running</h2>
-          <p>Your money is not currently in a trade. Start with a practice trade when you feel ready.</p>
-        </template>
-      </div>
-      <button class="button secondary trade-status-action" type="button" @click="tab = currentTrade ? 'dashboard' : 'trade'">
-        {{ currentTrade ? 'View open trade' : 'Start a practice trade' }}
-      </button>
-    </section>
+    <div class="app-main">
+      <header class="app-topbar">
+        <div class="topbar-left">
+          <button class="mobile-menu-btn" type="button" aria-label="Open menu" @click="sidebarOpen = true">
+            <svg class="nav-svg" viewBox="0 0 24 24"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+          </button>
+          <div>
+            <h1 class="topbar-page-title">{{ currentTabHelp.title }}</h1>
+            <div class="topbar-page-meta">
+              <span class="status-dot" :class="stale ? 'warn' : 'ok'"></span>
+              <span>{{ stale ? 'Feed stale' : 'Live feed' }} · {{ lastUpdatedLabel }}</span>
+              <span class="meta-sep">·</span>
+              <span>Bot: <strong>{{ autoTrader.running ? (autoTrader.mode === 'live' ? 'LIVE ON' : 'PAPER ON') : 'OFF' }}</strong></span>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button class="button secondary compact-btn" :disabled="busy" @click="scanMarket">Scan Now</button>
+          <button v-if="autoTrader.running" class="button danger compact-btn" :disabled="busy" @click="stopAuto">Stop Bot</button>
+          <button
+            v-else
+            class="button compact-btn"
+            :disabled="busy"
+            @click="startAuto(settingsForm.live_trading_enabled ? 'live' : 'paper')"
+          >
+            {{ settingsForm.live_trading_enabled ? 'Start Live Bot' : 'Start Practice Bot' }}
+          </button>
+          <button
+            class="button secondary icon-button"
+            type="button"
+            :aria-label="`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`"
+            :title="`Switch to ${theme === 'dark' ? 'light' : 'dark'} theme`"
+            @click="theme = theme === 'dark' ? 'light' : 'dark'"
+          >
+            {{ theme === 'dark' ? '☀' : '☾' }}
+          </button>
+        </div>
+      </header>
+
+      <main class="page-shell">
+        <div v-if="autoTrader.halted_reason" class="status-banner error" style="margin-bottom: 16px;">
+          <strong>Auto-trader halted:</strong> {{ autoTrader.halted_reason }}
+        </div>
+        <section
+          v-if="(tab === 'dashboard' || tab === 'trade') && currentTrade"
+          class="trade-status trade-status-running"
+          aria-live="polite"
+        >
+          <div class="trade-status-icon" aria-hidden="true">
+            <span class="status-pulse"></span>
+          </div>
+          <div class="trade-status-copy">
+            <span class="trade-status-label">Active position</span>
+            <h2>{{ currentTrade.kind }} — {{ currentTrade.symbol }} {{ currentTrade.direction }}</h2>
+            <p>
+              <template v-if="currentTrade.amount !== undefined">{{ formatCurrency(currentTrade.amount) }}</template>
+              <template v-if="currentTrade.started"> · opened {{ friendlyDateTime(currentTrade.started) }}</template>
+              <template v-if="openTradeCount > 1"> · {{ openTradeCount }} open total</template>
+            </p>
+          </div>
+          <button class="button secondary compact-btn" type="button" @click="selectTab('signals')">View open trades</button>
+        </section>
 
     <section v-show="tab === 'dashboard'" class="hero-panel">
       <div class="stats-grid">
@@ -1865,6 +1967,23 @@ onMounted(fetchBootstrap)
                       <small class="field-help">Saves part of your stake instead of losing 100%. On Deriv Multipliers, also sent to Deriv as a server-side Stop Loss. 0 = off.</small>
                     </div>
                     <div class="field">
+                      <label>Move SL to Break-Even after (+%)</label>
+                      <input v-model.number="settingsForm.breakeven_arm_pct" class="input" type="number" min="0" max="200" step="1" />
+                      <small class="field-help">Once profit hits this %, tightens Deriv server SL to break-even (one-way only, never widens). 0 = off.</small>
+                    </div>
+                    <div class="field full-span">
+                      <label class="checkbox-row">
+                        <input v-model="settingsForm.structure_exit_enabled" type="checkbox" />
+                        <span>Smart Structure-Break Early Cut (cut losers if EMA + VWAP both break, hold intact pullbacks)</span>
+                      </label>
+                    </div>
+                    <div class="field full-span">
+                      <label class="checkbox-row">
+                        <input v-model="settingsForm.auto_flatten_before_close_enabled" type="checkbox" />
+                        <span>Auto-flatten open Multipliers 10 min before daily market close (no overnight bleed)</span>
+                      </label>
+                    </div>
+                    <div class="field">
                       <label>Check live profit every (seconds)</label>
                       <input v-model.number="settingsForm.guardian_check_interval_seconds" class="input" type="number" min="5" max="60" step="1" />
                       <small class="field-help">10s catches fast spikes and pullbacks in real time.</small>
@@ -2012,6 +2131,24 @@ onMounted(fetchBootstrap)
                   <div class="field">
                     <label>Rest after a loss (minutes)</label>
                     <input v-model.number="settingsForm.loss_cooldown_minutes" class="input" type="number" min="0" max="1440" />
+                  </div>
+                  <div class="field">
+                    <label>Per-market cooldown after a loss (min)</label>
+                    <input v-model.number="settingsForm.symbol_loss_cooldown_minutes" class="input" type="number" min="0" max="1440" />
+                    <small class="field-help">Stops re-entering the exact same market in sideways chop (recommended: 15).</small>
+                  </div>
+                  <div class="field full-span">
+                    <label class="checkbox-row">
+                      <input v-model="settingsForm.daily_profit_ratchet_enabled" type="checkbox" />
+                      <span>Daily Profit Ratchet (lock in gains once today hits profit threshold)</span>
+                    </label>
+                  </div>
+                  <div v-if="settingsForm.daily_profit_ratchet_enabled" class="field full-span">
+                    <label>Arm ratchet at ($ profit) / Keep at least (%)</label>
+                    <div class="inline-actions">
+                      <div class="mini-field"><span>Arm at ($)</span><input v-model.number="settingsForm.daily_profit_ratchet_arm" class="input" type="number" min="0.5" max="10000" step="0.5" /></div>
+                      <div class="mini-field"><span>Keep (%)</span><input v-model.number="settingsForm.daily_profit_ratchet_keep_pct" class="input" type="number" min="10" max="95" step="5" /></div>
+                    </div>
                   </div>
                   <div class="field">
                     <label>Daily profit goal ($)</label>
@@ -2523,105 +2660,198 @@ onMounted(fetchBootstrap)
 
         <article v-show="tab === 'backtest'" class="card section-card">
           <div class="section-head">
-            <h2>Test the strategy with past market data</h2>
+            <h2>Strategy Backtester (Multipliers &amp; Rise/Fall)</h2>
             <p class="beginner-intro">
-              This is a practice run. It checks what might have happened if the app had used its strategy in the
-              past. It does not place a real trade, and good past results do not guarantee future profit.
+              Simulate your exact Multiplier, Stop-Loss, Break-Even, and Trailing rules over historical Deriv candles with intra-candle high/low wick checks before depositing.
             </p>
             <div class="form-grid backtest-options">
               <div class="field">
-                <label>How long should each practice trade stay open?</label>
-                <select v-model.number="backtestOptions.horizon_bars" class="select">
-                  <option :value="1">Very short</option>
-                  <option :value="5">Short</option>
-                  <option :value="10">Medium</option>
-                  <option :value="20">Longer</option>
+                <label>Contract mode</label>
+                <select v-model="backtestOptions.contract_mode" class="select">
+                  <option value="multiplier">Deriv Multipliers (Recommended)</option>
+                  <option value="rise_fall">Rise/Fall (Fixed expiry)</option>
                 </select>
-                <small class="field-help">The app currently checks {{ backtestOptions.horizon_bars }} market periods before closing.</small>
+              </div>
+              <div v-if="backtestOptions.contract_mode === 'multiplier'" class="field">
+                <label>Multiplier strength</label>
+                <select v-model.number="backtestOptions.multiplier" class="select">
+                  <option :value="20">20x</option>
+                  <option :value="40">40x</option>
+                  <option :value="50">50x</option>
+                  <option :value="100">100x (Standard)</option>
+                  <option :value="200">200x</option>
+                  <option :value="400">400x</option>
+                  <option :value="500">500x</option>
+                </select>
+              </div>
+              <div v-if="backtestOptions.contract_mode === 'multiplier'" class="field">
+                <label>Stake per trade ($)</label>
+                <input v-model.number="backtestOptions.stake" class="input" type="number" min="1" max="1000" step="0.5" />
               </div>
               <div class="field">
-                <label>How much history should we test?</label>
-                <select v-model.number="backtestOptions.candle_count" class="select">
-                  <option :value="250">A little</option>
-                  <option :value="500">A normal amount</option>
-                  <option :value="1000">A lot</option>
-                  <option :value="2500">A very large amount</option>
+                <label>Max hold (candles)</label>
+                <select v-model.number="backtestOptions.horizon_bars" class="select">
+                  <option :value="5">5 bars (~25m on 5m)</option>
+                  <option :value="12">12 bars (~1h on 5m)</option>
+                  <option :value="24">24 bars (~2h on 5m)</option>
+                  <option :value="36">36 bars (~3h on 5m)</option>
                 </select>
-                <small class="field-help">More history takes longer but gives the strategy more situations to try.</small>
+              </div>
+              <div class="field">
+                <label>Historical candles</label>
+                <select v-model.number="backtestOptions.candle_count" class="select">
+                  <option :value="500">500 candles</option>
+                  <option :value="1000">1,000 candles</option>
+                  <option :value="2500">2,500 candles</option>
+                  <option :value="5000">5,000 candles</option>
+                </select>
+              </div>
+              <div v-if="backtestOptions.contract_mode === 'multiplier'" class="field">
+                <label>Est. spread/cost (% of stake)</label>
+                <input v-model.number="backtestOptions.spread_pct_of_stake" class="input" type="number" min="0" max="20" step="0.5" />
               </div>
             </div>
+            <div class="actions" style="margin-top: 14px;">
+              <button class="button" :disabled="busy" @click="runBacktests(false)">Run Backtest</button>
+              <button class="button secondary" :disabled="busy" @click="runBacktests(true)">Compare 50x / 100x / 200x</button>
+            </div>
             <details class="advanced-options">
-              <summary>Advanced cost settings</summary>
+              <summary>Rise/Fall &amp; Fee options</summary>
               <div class="form-grid">
                 <div class="field">
-                  <label>Broker payout percentage</label>
+                  <label>Broker payout percentage (Rise/Fall only)</label>
                   <input v-model.number="backtestOptions.payout_pct" class="input" type="number" min="0" max="500" />
-                  <small class="field-help">Leave at 0 if you do not use fixed-payout trades.</small>
                 </div>
                 <div class="field">
-                  <label>Trading fee percentage</label>
-                  <input v-model.number="backtestOptions.fee_pct" class="input" type="number" min="0" max="5" step="0.01" placeholder="Detected automatically" />
-                  <small class="field-help">The amount a broker charges when buying or selling.</small>
+                  <label>Exchange fee percentage</label>
+                  <input v-model.number="backtestOptions.fee_pct" class="input" type="number" min="0" max="5" step="0.01" placeholder="Auto" />
                 </div>
                 <div class="field">
                   <label class="checkbox-row">
                     <input v-model="backtestOptions.use_guardian" type="checkbox" />
-                    <span>Simulate Active Trade Guardian (early TP, spike grab, trailing, SL)</span>
+                    <span>Simulate Guardian exits (Rise/Fall mode)</span>
                   </label>
-                  <small class="field-help">Uses your saved Guardian thresholds to simulate early exits bar-by-bar.</small>
                 </div>
               </div>
             </details>
           </div>
           <div class="section-body">
             <div v-if="lastBacktest" class="stack-list">
-              <div class="item-card">
-                <div class="item-row">
-                  <div class="item-title">Latest practice run</div>
-                  <div class="kv">{{ friendlyDateTime(lastBacktest.run_at) }}</div>
+              <div v-if="(candleBacktest?.multiplier_comparison || []).length" class="item-card">
+                <div class="item-row" style="margin-bottom: 10px;">
+                  <div class="item-title">Multiplier Comparison Matrix (50x vs 100x vs 200x)</div>
+                  <span v-if="candleBacktest.recommended_multiplier" class="signal-pill buy">
+                    Best: {{ candleBacktest.recommended_multiplier }}x
+                  </span>
                 </div>
-                <div v-if="candleBacktest" class="item-row">
-                  <div class="item-title">Trades the strategy tried</div>
-                  <div class="kv">
-                    {{ candleBacktest.trades || 0 }} practice trades · {{ formatRate(candleBacktest.win_rate) }} ended positively
-                  </div>
-                </div>
-                <div class="item-row">
-                  <div class="item-title">Safety checks passed</div>
-                  <div class="kv">{{ lastBacktest.scenario_passes }} / {{ lastBacktest.scenario_total }}</div>
-                </div>
-                <div class="item-row">
-                  <div class="item-title">Suggested portfolio changes</div>
-                  <div class="kv">{{ lastBacktest.rebalance_check?.action_count || 0 }} suggestions</div>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Multiplier</th>
+                        <th class="num">Trades</th>
+                        <th class="num">Win Rate</th>
+                        <th class="num">Profit Factor</th>
+                        <th class="num">Net P&amp;L ($)</th>
+                        <th class="num">Max Drawdown</th>
+                        <th class="num">Max Streak</th>
+                        <th>Verdict</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="cmp in candleBacktest.multiplier_comparison" :key="`cmp-${cmp.multiplier}`">
+                        <td><strong>{{ cmp.multiplier }}x</strong></td>
+                        <td class="num">{{ cmp.trades }}</td>
+                        <td class="num">{{ formatRate(cmp.win_rate) }}</td>
+                        <td class="num">{{ cmp.profit_factor }}</td>
+                        <td class="num" :class="cmp.net_pnl_usd >= 0 ? 'up' : 'down'">
+                          {{ cmp.net_pnl_usd >= 0 ? '+' : '−' }}{{ formatCurrency(Math.abs(cmp.net_pnl_usd)) }}
+                        </td>
+                        <td class="num">{{ formatCurrency(cmp.max_drawdown_usd) }}</td>
+                        <td class="num">{{ cmp.max_loss_streak }}</td>
+                        <td>
+                          <span class="signal-pill" :class="cmp.verdict === 'strong' ? 'buy' : cmp.verdict === 'borderline' ? 'hold' : 'sell'">
+                            {{ cmp.verdict === 'strong' ? 'READY' : cmp.verdict === 'borderline' ? 'BORDERLINE' : 'NOT READY' }}
+                          </span>
+                        </td>
+                        <td class="num">
+                          <button class="button secondary compact-btn" :disabled="busy" @click="applyRecommendedMultiplier(cmp.multiplier)">
+                            Apply {{ cmp.multiplier }}x
+                          </button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
               </div>
 
               <div v-for="row in candleBacktest?.results || []" :key="`bt-${row.symbol}`" class="item-card">
-                <div v-if="row.fee_pct" class="kv">
-                  After estimated fees: {{ row.total_net_return_pct }}% total result ·
-                  {{ formatRate(row.net_win_rate) }} of trades ended positively · largest drop {{ row.max_net_drawdown_pct }}%
-                </div>
                 <div class="item-row">
-                  <div class="item-title">{{ row.symbol }}</div>
-                  <div class="kv">{{ row.trades }} practice trades · {{ formatRate(row.win_rate) }} ended positively</div>
+                  <div>
+                    <div class="item-title">{{ row.symbol }}</div>
+                    <span class="muted">{{ row.trades }} trades over {{ row.candles }} candles · Win rate {{ formatRate(row.win_rate) }}</span>
+                  </div>
+                  <span
+                    v-if="row.multiplier_summary"
+                    class="signal-pill"
+                    :class="row.multiplier_summary.verdict === 'strong' ? 'buy' : row.multiplier_summary.verdict === 'borderline' ? 'hold' : 'sell'"
+                  >
+                    {{ row.multiplier_summary.verdict === 'strong' ? 'STRONG EDGE' : row.multiplier_summary.verdict === 'borderline' ? 'BORDERLINE' : 'NOT READY FOR REAL' }}
+                  </span>
                 </div>
-                <div class="item-row">
-                  <span class="muted">Overall result {{ row.total_return_pct }}% · largest drop {{ row.max_drawdown_pct }}%</span>
-                  <span class="muted">Tested {{ row.candles }} past market periods</span>
+
+                <div v-if="row.multiplier_summary" class="scorecard-grid">
+                  <div class="scorecard-kpi">
+                    <span>Net P&amp;L ({{ row.multiplier_summary.multiplier }}x @ {{ formatCurrency(row.multiplier_summary.stake) }})</span>
+                    <strong :class="row.multiplier_summary.net_pnl_usd >= 0 ? 'up' : 'down'">
+                      {{ row.multiplier_summary.net_pnl_usd >= 0 ? '+' : '−' }}{{ formatCurrency(Math.abs(row.multiplier_summary.net_pnl_usd)) }}
+                    </strong>
+                  </div>
+                  <div class="scorecard-kpi">
+                    <span>Profit Factor</span>
+                    <strong>{{ row.multiplier_summary.profit_factor }}</strong>
+                  </div>
+                  <div class="scorecard-kpi">
+                    <span>Avg Win / Avg Loss</span>
+                    <strong>+{{ formatCurrency(row.multiplier_summary.avg_win_usd) }} / −{{ formatCurrency(row.multiplier_summary.avg_loss_usd) }}</strong>
+                  </div>
+                  <div class="scorecard-kpi">
+                    <span>Max Drawdown / Streak</span>
+                    <strong>{{ formatCurrency(row.multiplier_summary.max_drawdown_usd) }} · {{ row.multiplier_summary.max_loss_streak }} losses</strong>
+                  </div>
+                  <div class="scorecard-kpi">
+                    <span>Suggested Min Deposit</span>
+                    <strong>{{ formatCurrency(row.multiplier_summary.recommended_min_balance) }}</strong>
+                  </div>
                 </div>
-                <div v-if="row.guardian_summary" class="kv">
-                  Guardian exits: {{ row.guardian_summary.early_exits }} early
-                  ({{ Object.entries(row.guardian_summary.exit_reasons || {}).map(([k, v]) => k + ': ' + v).join(', ') }})
+
+                <div v-if="row.multiplier_summary" class="kv" style="margin-top: 8px;">
+                  Exits: {{ Object.entries(row.multiplier_summary.exit_reasons || {}).map(([k, v]) => `${k}: ${v}`).join(' · ') }}
                 </div>
-                <div v-if="row.payout" class="item-row">
-                  <span class="muted">At {{ Math.round(row.payout * 100) }}% payout: {{ row.net_per_stake >= 0 ? '+' : '' }}{{ row.net_per_stake }} per $1 staked</span>
-                  <span class="muted">Needs {{ formatRate(row.break_even_win_rate) }} positive trades to avoid a loss</span>
+
+                <div v-if="!row.multiplier_summary" class="item-row">
+                  <span class="muted">Overall return {{ row.total_return_pct }}% · max drawdown {{ row.max_drawdown_pct }}%</span>
+                  <span v-if="row.payout" class="muted">At {{ Math.round(row.payout * 100) }}% payout: {{ row.net_per_stake >= 0 ? '+' : '' }}{{ row.net_per_stake }} / stake</span>
                 </div>
-                <svg v-if="(row.equity_curve || []).length > 1" viewBox="0 0 240 48" preserveAspectRatio="none" style="width: 100%; height: 48px" role="img" :aria-label="`${row.symbol} equity curve`">
-                  <line x1="0" x2="240" :y1="zeroLine(row.equity_curve)" :y2="zeroLine(row.equity_curve)" stroke="currentColor" stroke-opacity="0.25" stroke-dasharray="4 4" />
-                  <path :d="sparkPath(row.equity_curve)" fill="none" :stroke="(row.equity_curve)[(row.equity_curve).length - 1] >= 0 ? '#22c55e' : '#ef4444'" stroke-width="2" vector-effect="non-scaling-stroke" />
+
+                <svg v-if="(row.multiplier_summary?.usd_equity_curve || row.equity_curve || []).length > 1" viewBox="0 0 240 48" preserveAspectRatio="none" style="width: 100%; height: 48px; margin-top: 8px;" role="img" :aria-label="`${row.symbol} equity curve`">
+                  <line x1="0" x2="240" :y1="zeroLine(row.multiplier_summary?.usd_equity_curve || row.equity_curve)" :y2="zeroLine(row.multiplier_summary?.usd_equity_curve || row.equity_curve)" stroke="currentColor" stroke-opacity="0.25" stroke-dasharray="4 4" />
+                  <path :d="sparkPath(row.multiplier_summary?.usd_equity_curve || row.equity_curve)" fill="none" :stroke="(row.multiplier_summary?.usd_equity_curve || row.equity_curve).at(-1) >= 0 ? '#16a34a' : '#dc2626'" stroke-width="2" vector-effect="non-scaling-stroke" />
                 </svg>
+
+                <div v-if="(row.by_hour_sast || []).length" class="hour-strip">
+                  <div class="hour-strip-title">Performance by Hour (SAST)</div>
+                  <div class="hour-bars">
+                    <div v-for="h in row.by_hour_sast" :key="`bth-${row.symbol}-${h.hour_sast}`" class="hour-pill" :class="h.net_pnl_usd > 0 ? 'up' : h.net_pnl_usd < 0 ? 'down' : ''">
+                      <span>{{ h.label }}</span>
+                      <strong>{{ h.net_pnl_usd >= 0 ? '+' : '' }}{{ h.net_pnl_usd }}</strong>
+                      <small>{{ h.wins }}/{{ h.trades }}</small>
+                    </div>
+                  </div>
+                </div>
               </div>
+
               <div v-for="error in candleBacktest?.errors || []" :key="`bterr-${error.symbol}`" class="item-card">
                 <div class="item-row">
                   <div class="item-title">{{ error.symbol }}</div>
@@ -2644,7 +2874,94 @@ onMounted(fetchBootstrap)
                 <div class="note">{{ result.reason }}</div>
               </div>
             </div>
-            <div v-else class="empty-state">No practice test yet. Select your options, then choose “Test the strategy”.</div>
+            <div v-else class="empty-state">Click <strong>Run Backtest</strong> or <strong>Compare 50x / 100x / 200x</strong> to test your strategy on historical Deriv candles.</div>
+          </div>
+        </article>
+
+        <article v-show="tab === 'analytics'" class="card section-card">
+          <div class="section-head">
+            <h2>Performance Analytics</h2>
+            <p v-if="analyticsData.source === 'deriv_live' && analyticsData.account_id">
+              Synced directly with Deriv account {{ analyticsData.account_id }} (South African time).
+            </p>
+            <p v-else>Recorded closed-trade performance across live and practice sessions (SAST).</p>
+          </div>
+          <div class="section-body stack-list">
+            <div class="scorecard-grid">
+              <div class="scorecard-kpi">
+                <span>Today Net (SAST)</span>
+                <strong :class="todayResults.net >= 0 ? 'up' : 'down'">
+                  {{ todayResults.net >= 0 ? '+' : '−' }}{{ formatCurrency(Math.abs(todayResults.net)) }}
+                </strong>
+                <small>{{ todayResults.wins }}W / {{ todayResults.losses }}L today</small>
+              </div>
+              <div class="scorecard-kpi">
+                <span>Total Closed Trades</span>
+                <strong>{{ analyticsData.trades || 0 }}</strong>
+                <small>{{ analyticsData.wins || 0 }} won · {{ analyticsData.losses || 0 }} lost</small>
+              </div>
+              <div class="scorecard-kpi">
+                <span>Win Rate</span>
+                <strong>{{ formatRate(analyticsData.win_rate) }}</strong>
+                <small>Profit Factor: {{ analyticsData.profit_factor ?? 0 }}</small>
+              </div>
+              <div class="scorecard-kpi">
+                <span>Avg Win / Avg Loss</span>
+                <strong>+{{ formatCurrency(analyticsData.avg_win) }} / −{{ formatCurrency(analyticsData.avg_loss) }}</strong>
+                <small>Net: {{ analyticsData.net >= 0 ? '+' : '−' }}{{ formatCurrency(Math.abs(analyticsData.net || 0)) }}</small>
+              </div>
+            </div>
+
+            <div class="item-card">
+              <div class="item-title" style="margin-bottom: 10px;">Performance by Market</div>
+              <div v-if="(analyticsData.by_symbol || []).length" class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Market</th>
+                      <th class="num">Trades</th>
+                      <th class="num">Win Rate</th>
+                      <th class="num">Profit Factor</th>
+                      <th class="num">Avg Win</th>
+                      <th class="num">Avg Loss</th>
+                      <th class="num">Net P&amp;L</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="s in analyticsData.by_symbol" :key="`an-${s.symbol}`">
+                      <td><strong>{{ s.mt5_symbol || s.symbol }}</strong> <span class="muted">{{ s.symbol }}</span></td>
+                      <td class="num">{{ s.trades }}</td>
+                      <td class="num">{{ formatRate(s.win_rate) }}</td>
+                      <td class="num">{{ s.profit_factor }}</td>
+                      <td class="num up">+{{ formatCurrency(s.avg_win) }}</td>
+                      <td class="num down">−{{ formatCurrency(s.avg_loss) }}</td>
+                      <td class="num" :class="s.net >= 0 ? 'up' : 'down'">
+                        <strong>{{ s.net >= 0 ? '+' : '−' }}{{ formatCurrency(Math.abs(s.net)) }}</strong>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="empty-state">No closed trades recorded yet. Run on Demo to collect live analytics.</div>
+            </div>
+
+            <div class="item-card">
+              <div class="item-row" style="margin-bottom: 10px;">
+                <div class="item-title">Best &amp; Worst Hours (SAST)</div>
+                <div v-if="analyticsData.best_hour_sast" class="kv">
+                  Best: <strong>{{ analyticsData.best_hour_sast.label }}</strong> ({{ analyticsData.best_hour_sast.net >= 0 ? '+' : '' }}{{ analyticsData.best_hour_sast.net }})
+                  <template v-if="analyticsData.worst_hour_sast"> · Worst: <strong>{{ analyticsData.worst_hour_sast.label }}</strong> ({{ analyticsData.worst_hour_sast.net >= 0 ? '+' : '' }}{{ analyticsData.worst_hour_sast.net }})</template>
+                </div>
+              </div>
+              <div v-if="(analyticsData.by_hour_sast || []).length" class="hour-bars">
+                <div v-for="h in analyticsData.by_hour_sast" :key="`anh-${h.hour_sast}`" class="hour-pill" :class="h.net > 0 ? 'up' : h.net < 0 ? 'down' : ''">
+                  <span>{{ h.label }}</span>
+                  <strong>{{ h.net >= 0 ? '+' : '' }}{{ h.net }}</strong>
+                  <small>{{ h.wins }}/{{ h.trades }} ({{ Math.round(h.win_rate * 100) }}%)</small>
+                </div>
+              </div>
+              <div v-else class="empty-state">Hourly breakdown will appear once trades close.</div>
+            </div>
           </div>
         </article>
       </section>
@@ -2742,5 +3059,7 @@ onMounted(fetchBootstrap)
       @confirm="settleConfirm(true)"
       @cancel="settleConfirm(false)"
     />
-  </main>
+      </main>
+    </div>
+  </div>
 </template>

@@ -538,6 +538,28 @@ class DerivCommunityClient:
     def sell_contract(self, contract_id: int | str, price: float = 0.0) -> dict:
         return self.send({"sell": int(contract_id), "price": float(price)}).get("sell") or {}
 
+    def update_contract_limit_order(
+        self,
+        contract_id: int | str,
+        *,
+        stop_loss: Optional[float] = None,
+        take_profit: Optional[float] = None,
+    ) -> dict:
+        limit_order: dict = {}
+        if stop_loss is not None and float(stop_loss) > 0:
+            limit_order["stop_loss"] = round(float(stop_loss), 2)
+        if take_profit is not None and float(take_profit) > 0:
+            limit_order["take_profit"] = round(float(take_profit), 2)
+        if not limit_order:
+            return {}
+        return self.send(
+            {
+                "contract_update": 1,
+                "contract_id": int(contract_id),
+                "limit_order": limit_order,
+            }
+        ).get("contract_update") or {}
+
     def get_open_contracts(self) -> list[dict]:
         portfolio = self.send({"portfolio": 1}).get("portfolio") or {}
         rows = portfolio.get("contracts")

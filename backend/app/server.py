@@ -41,6 +41,7 @@ from app.autotrader import (
     parse_market_closed_until,
     performance,
     pick_entries,
+    recommended_server_stop_loss,
     record_close,
     resolve_live_stake,
     roll_day,
@@ -257,6 +258,13 @@ DEFAULT_STATE = {
         "market_close_hour_utc": 21,
         "deriv_contract_mode": "rise_fall",
         "deriv_multiplier": 100,
+        "breakeven_arm_pct": 0.0,
+        "symbol_loss_cooldown_minutes": 0,
+        "structure_exit_enabled": False,
+        "auto_flatten_before_close_enabled": False,
+        "daily_profit_ratchet_enabled": False,
+        "daily_profit_ratchet_arm": 0.0,
+        "daily_profit_ratchet_keep_pct": 50.0,
     },
     "portfolio": [],
     "trade_history": [],
@@ -352,6 +360,7 @@ def normalize_symbols(symbols: object) -> list[dict]:
                 "symbol": symbol,
                 "label": str(item.get("label") or item.get("display_name") or symbol).strip() or symbol,
                 "asset_class": normalize_asset_class(item.get("asset_class")),
+                "auto_trade": bool(item.get("auto_trade", True)),
             }
         )
     return cleaned
@@ -809,8 +818,27 @@ def evaluate_snapshot(snapshot: dict, settings: dict) -> dict:
     }
 
 
+def mt5_symbol_name(symbol: str) -> str:
+    raw = str(symbol or "").strip()
+    for prefix in ("frx", "cry", "OTC_"):
+        if raw.startswith(prefix) and len(raw) > len(prefix):
+            return raw[len(prefix):]
+    return raw
+
+
 def market_view(settings: dict) -> list[dict]:
-    return [evaluate_snapshot(dict(row), settings) for row in configured_market_snapshots(settings)]
+    sym_map = symbol_map_from_settings(settings)
+    rows = []
+    for row in configured_market_snapshots(settings):
+        evaluated = evaluate_snapshot(dict(row), settings)
+        meta = sym_map.get(evaluated["symbol"]) or {}
+        adx = float(evaluated.get("adx") or 0.0)
+        strength = "Strong" if adx >= 30.0 else ("Moderate" if adx >= 22.0 else "Building")
+        evaluated["auto_trade"] = bool(meta.get("auto_trade", True))
+        evaluated["mt5_symbol"] = mt5_symbol_name(evaluated["symbol"])
+        evaluated["signal_strength"] = strength
+        rows.append(evaluated)
+    return rows
 
 
 def run_market_scan(state: dict) -> dict:
@@ -979,14 +1007,37 @@ def https_url(value: object, default: str) -> str:
 def candle_backtest(settings: dict, options: dict) -> dict:
     """Replay the rule engine over real candles for every configured symbol."""
     symbols = normalize_symbols(settings.get("symbols", []))
+    target_symbol = str(options.get("symbol") or "").strip()
+    if target_symbol:
+        symbols = [row for row in symbols if row["symbol"] == target_symbol] or symbols
     granularity = settings.get("market_granularity", DEFAULT_GRANULARITY)
-    horizon = clamp_int(options.get("horizon_bars"), 5, 1, 100)
+    horizon = clamp_int(options.get("horizon_bars"), 12, 1, 200)
     count = clamp_int(options.get("candle_count"), 1000, 150, 5000)
     window = clamp_int(options.get("window"), 100, 50, 1000)
     payout = clamp_float(options.get("payout_pct"), 0.0, 0.0, 500.0) / 100.0
     default_fee = 0.1 if str(settings.get("market_source")) == "binance" else 0.0
     fee = clamp_float(options.get("fee_pct", default_fee), default_fee, 0.0, 5.0)
     use_guardian = bool(options.get("use_guardian", False))
+    contract_mode = str(
+        options.get("contract_mode") or settings.get("deriv_contract_mode") or "rise_fall"
+    ).strip().lower()
+    if contract_mode not in {"rise_fall", "multiplier"}:
+        contract_mode = "rise_fall"
+    multiplier = clamp_int(options.get("multiplier"), int(settings.get("deriv_multiplier") or 100), 1, 2000)
+    stake = clamp_float(options.get("stake"), float(settings.get("live_trade_stake") or 1.0), 0.35, 10000.0)
+    spread_pct = clamp_float(options.get("spread_pct_of_stake"), 3.0, 0.0, 50.0)
+    compare_multipliers = bool(options.get("compare_multipliers", False))
+    bt_settings = dict(settings)
+    for override_key in (
+        "early_stop_loss_pct",
+        "early_take_profit_pct",
+        "breakeven_arm_pct",
+        "trailing_arm_pct",
+        "trailing_pullback_pct",
+        "symbol_loss_cooldown_minutes",
+    ):
+        if options.get(override_key) is not None:
+            bt_settings[override_key] = float(options[override_key])
     report = {
         "source": str(settings.get("market_source") or "deriv"),
         "granularity": granularity,
@@ -995,7 +1046,13 @@ def candle_backtest(settings: dict, options: dict) -> dict:
         "payout_pct": round(payout * 100, 2),
         "fee_pct": fee,
         "use_guardian": use_guardian,
+        "contract_mode": contract_mode,
+        "multiplier": multiplier,
+        "stake": stake,
+        "spread_pct_of_stake": spread_pct,
         "results": [],
+        "multiplier_comparison": [],
+        "recommended_multiplier": None,
         "errors": [],
     }
     if not symbols:
@@ -1007,29 +1064,89 @@ def candle_backtest(settings: dict, options: dict) -> dict:
         report["errors"].append({"symbol": "-", "error": str(exc)})
         return report
     report["source"] = provider.name
+    fetched_candles: list[tuple[dict, list]] = []
     for entry in symbols:
         symbol = entry["symbol"]
         try:
             candles = provider.get_candles(symbol, granularity=granularity, count=count)
+            fetched_candles.append((entry, candles))
             report["results"].append(
                 run_backtest(
                     symbol,
                     entry["asset_class"],
                     candles,
-                    settings,
+                    bt_settings,
                     evaluate_snapshot,
                     horizon=horizon,
                     window=window,
-                    direction=settings.get("trade_direction", "both"),
+                    direction=bt_settings.get("trade_direction", "both"),
                     payout=payout or None,
                     fee_pct=fee,
                     use_guardian=use_guardian,
+                    contract_mode=contract_mode,
+                    multiplier=multiplier,
+                    stake=stake,
+                    spread_pct_of_stake=spread_pct,
                 )
             )
         except MarketDataError as exc:
             report["errors"].append({"symbol": symbol, "error": str(exc)})
         except Exception as exc:
             report["errors"].append({"symbol": symbol, "error": f"{type(exc).__name__}: {exc}"})
+
+    if compare_multipliers and fetched_candles:
+        compare_levels = options.get("compare_levels") or [50, 100, 200]
+        comparisons = []
+        for mult_level in compare_levels:
+            lvl = clamp_int(mult_level, 100, 1, 2000)
+            net_sum = gross_p = gross_l = max_dd = 0.0
+            total_t = total_w = worst_streak = 0
+            for entry, candles in fetched_candles:
+                try:
+                    res = run_backtest(
+                        entry["symbol"],
+                        entry["asset_class"],
+                        candles,
+                        bt_settings,
+                        evaluate_snapshot,
+                        horizon=horizon,
+                        window=window,
+                        direction=bt_settings.get("trade_direction", "both"),
+                        contract_mode="multiplier",
+                        multiplier=lvl,
+                        stake=stake,
+                        spread_pct_of_stake=spread_pct,
+                    )
+                    ms = res.get("multiplier_summary") or {}
+                    total_t += int(res.get("trades") or 0)
+                    total_w += int(res.get("wins") or 0)
+                    net_sum += float(ms.get("net_pnl_usd") or 0.0)
+                    gross_p += float(ms.get("gross_profit_usd") or 0.0)
+                    gross_l += float(ms.get("gross_loss_usd") or 0.0)
+                    max_dd = max(max_dd, float(ms.get("max_drawdown_usd") or 0.0))
+                    worst_streak = max(worst_streak, int(ms.get("max_loss_streak") or 0))
+                except Exception:
+                    continue
+            pf = round(gross_p / gross_l, 2) if gross_l > 0 else (99.0 if gross_p > 0 else 0.0)
+            verdict = "strong" if (total_t >= 10 and pf >= 1.3 and net_sum > 0) else ("borderline" if (total_t >= 5 and net_sum > 0 and pf >= 1.05) else "not_ready")
+            comparisons.append(
+                {
+                    "multiplier": lvl,
+                    "trades": total_t,
+                    "wins": total_w,
+                    "win_rate": round(total_w / total_t, 4) if total_t else None,
+                    "net_pnl_usd": round(net_sum, 2),
+                    "profit_factor": pf,
+                    "max_drawdown_usd": round(max_dd, 2),
+                    "max_loss_streak": worst_streak,
+                    "verdict": verdict,
+                }
+            )
+        report["multiplier_comparison"] = comparisons
+        if comparisons:
+            best = max(comparisons, key=lambda r: (r["net_pnl_usd"], r["profit_factor"], -r["max_drawdown_usd"]))
+            report["recommended_multiplier"] = best["multiplier"]
+
     trades = sum(row["trades"] for row in report["results"])
     wins = sum(row["wins"] for row in report["results"])
     report.update({"trades": trades, "wins": wins, "win_rate": round(wins / trades, 4) if trades else None})
@@ -1277,6 +1394,145 @@ def compute_today_results(
     }
 
 
+def compute_analytics(
+    state: dict,
+    broker_sync: Optional[dict] = None,
+) -> dict:
+    """Compute per-symbol and per-hour (SAST) performance analytics from live Deriv + local closed trades."""
+    sync = broker_sync if isinstance(broker_sync, dict) else {}
+    records: list[dict] = []
+    used_deriv = False
+    if sync.get("profit_table_synced") and not sync.get("account_mode_mismatch"):
+        used_deriv = True
+        for row in sync.get("recent_closed_trades") or []:
+            if not isinstance(row, dict):
+                continue
+            pnl = parse_event_pnl(row)
+            if pnl is None:
+                continue
+            records.append(
+                {
+                    "symbol": str(row.get("symbol") or "UNKNOWN"),
+                    "closed_at": str(row.get("closed_at") or ""),
+                    "pnl": pnl,
+                    "mode": "live",
+                }
+            )
+    if not used_deriv:
+        auto = state.get("auto_trader") or {}
+        for row in auto.get("closed_trades") or []:
+            if not isinstance(row, dict):
+                continue
+            pnl = parse_event_pnl(row)
+            if pnl is None:
+                continue
+            records.append(
+                {
+                    "symbol": str(row.get("symbol") or "UNKNOWN"),
+                    "closed_at": str(row.get("closed_at") or ""),
+                    "pnl": pnl,
+                    "mode": str(row.get("mode") or "paper"),
+                }
+            )
+        if not records:
+            closed_types = {"LIVE_SETTLED", "AUTO_CLOSE", "PAPER_CLOSE", "REBALANCE_CLOSE"}
+            for entry in state.get("trade_history") or []:
+                if not isinstance(entry, dict) or str(entry.get("type") or "").upper() not in closed_types:
+                    continue
+                pnl = parse_event_pnl(entry)
+                if pnl is None:
+                    continue
+                records.append(
+                    {
+                        "symbol": str(entry.get("symbol") or "UNKNOWN"),
+                        "closed_at": str(entry.get("timestamp") or ""),
+                        "pnl": pnl,
+                        "mode": "live" if entry.get("type") == "LIVE_SETTLED" else "paper",
+                    }
+                )
+
+    by_symbol: dict[str, dict] = {}
+    by_hour: dict[int, dict] = {}
+    pnls: list[float] = []
+    for rec in records:
+        pnl = float(rec["pnl"])
+        pnls.append(pnl)
+        sym = rec["symbol"]
+        srow = by_symbol.setdefault(
+            sym,
+            {"symbol": sym, "mt5_symbol": mt5_symbol_name(sym), "trades": 0, "wins": 0, "losses": 0, "gained": 0.0, "lost": 0.0, "net": 0.0},
+        )
+        srow["trades"] += 1
+        srow["net"] = round(srow["net"] + pnl, 2)
+        if pnl > 0:
+            srow["wins"] += 1
+            srow["gained"] = round(srow["gained"] + pnl, 2)
+        elif pnl < 0:
+            srow["losses"] += 1
+            srow["lost"] = round(srow["lost"] + abs(pnl), 2)
+
+        raw_ts = rec.get("closed_at")
+        if raw_ts:
+            try:
+                dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                h = dt.astimezone(SAST_TZ).hour
+                hrow = by_hour.setdefault(
+                    h,
+                    {"hour_sast": h, "label": f"{h:02d}:00", "trades": 0, "wins": 0, "losses": 0, "net": 0.0},
+                )
+                hrow["trades"] += 1
+                hrow["net"] = round(hrow["net"] + pnl, 2)
+                if pnl > 0:
+                    hrow["wins"] += 1
+                elif pnl < 0:
+                    hrow["losses"] += 1
+            except ValueError:
+                pass
+
+    symbol_list = []
+    for srow in by_symbol.values():
+        srow["win_rate"] = round(srow["wins"] / srow["trades"], 4) if srow["trades"] else 0.0
+        srow["profit_factor"] = round(srow["gained"] / srow["lost"], 2) if srow["lost"] > 0 else (99.0 if srow["gained"] > 0 else 0.0)
+        srow["avg_win"] = round(srow["gained"] / srow["wins"], 2) if srow["wins"] else 0.0
+        srow["avg_loss"] = round(srow["lost"] / srow["losses"], 2) if srow["losses"] else 0.0
+        symbol_list.append(srow)
+    symbol_list.sort(key=lambda r: r["net"], reverse=True)
+
+    hour_list = sorted(by_hour.values(), key=lambda r: r["hour_sast"])
+    for hrow in hour_list:
+        hrow["win_rate"] = round(hrow["wins"] / hrow["trades"], 4) if hrow["trades"] else 0.0
+
+    gained = round(sum(p for p in pnls if p > 0), 2)
+    lost = round(abs(sum(p for p in pnls if p < 0)), 2)
+    wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p < 0)
+    total = len(pnls)
+    best_hour = max(hour_list, key=lambda r: (r["net"], r["win_rate"])) if hour_list else None
+    worst_hour = min(hour_list, key=lambda r: (r["net"], r["win_rate"])) if hour_list else None
+    return {
+        "source": "deriv_live" if used_deriv else "local",
+        "account_id": str(sync.get("account_id") or ""),
+        "trades": total,
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / total, 4) if total else None,
+        "gained": gained,
+        "lost": lost,
+        "net": round(gained - lost, 2),
+        "profit_factor": round(gained / lost, 2) if lost > 0 else (99.0 if gained > 0 else 0.0),
+        "avg_win": round(gained / wins, 2) if wins else 0.0,
+        "avg_loss": round(lost / losses, 2) if losses else 0.0,
+        "best_trade": round(max(pnls), 2) if pnls else 0.0,
+        "worst_trade": round(min(pnls), 2) if pnls else 0.0,
+        "by_symbol": symbol_list,
+        "by_hour_sast": hour_list,
+        "best_hour_sast": best_hour,
+        "worst_hour_sast": worst_hour,
+    }
+
+
 def bootstrap_payload(state: dict) -> dict:
     settings = state.get("settings", {})
     state["portfolio"] = refresh_portfolio_prices(state.get("portfolio", []), settings)
@@ -1316,6 +1572,7 @@ def bootstrap_payload(state: dict) -> dict:
         "last_broker_status": state.get("last_broker_status"),
         "broker_sync": broker_sync,
         "today_results": compute_today_results(state, broker_sync),
+        "analytics": compute_analytics(state, broker_sync),
         "last_scan": state.get("last_scan"),
         "auto_trader": auto,
         "auto_performance": performance(auto.get("closed_trades") or []),
@@ -1365,6 +1622,10 @@ AUTO_NUMBER_SETTINGS = (
     ("mtf_granularity", 900, 60, 86400),
     ("market_close_hour_utc", 21, 0, 23),
     ("deriv_multiplier", 100, 1, 2000),
+    ("breakeven_arm_pct", 0.0, 0.0, 200.0),
+    ("symbol_loss_cooldown_minutes", 0, 0, 1440),
+    ("daily_profit_ratchet_arm", 0.0, 0.0, 1e9),
+    ("daily_profit_ratchet_keep_pct", 50.0, 10.0, 95.0),
 )
 
 AUTO_BOOL_SETTINGS = (
@@ -1377,6 +1638,9 @@ AUTO_BOOL_SETTINGS = (
     ("anchor_scalp_enabled", False),
     ("mtf_confirm_enabled", False),
     ("auto_clamp_duration_enabled", False),
+    ("structure_exit_enabled", False),
+    ("auto_flatten_before_close_enabled", False),
+    ("daily_profit_ratchet_enabled", False),
 )
 
 
@@ -1548,10 +1812,10 @@ def public_signals():
     market = market_view(state.get("settings", {}))
     signals = []
     public_fields = (
-        "symbol", "asset_class", "decision", "price", "regime", "stop_loss",
+        "symbol", "mt5_symbol", "asset_class", "decision", "price", "regime", "stop_loss",
         "take_profit", "risk_reward_ratio", "reason", "trade_plan",
         "stop_losses", "take_profits", "mt5_entries",
-        "exit_recommendation_basis",
+        "exit_recommendation_basis", "adx", "signal_strength", "auto_trade",
     )
     for row in market:
         if row.get("decision") == "HOLD":
@@ -1574,6 +1838,18 @@ def public_signals():
 @app.get("/api/rules")
 def rules():
     return jsonify({"rules": RULES})
+
+
+@app.get("/api/analytics")
+def analytics_route():
+    state = load_state()
+    broker_sync = BALANCE_SYNC.get_status(state.get("settings"), state.get("last_broker_status"))
+    return jsonify(
+        {
+            "analytics": compute_analytics(state, broker_sync),
+            "today_results": compute_today_results(state, broker_sync),
+        }
+    )
 
 
 @app.post("/api/scan")
@@ -2214,7 +2490,7 @@ def settle_live_trades(
             item["is_valid_to_sell"] = bool(status.get("is_valid_to_sell"))
             update_peak_profit(item, status.get("unrealized_profit"))
             signal = signals.get(item["symbol"])
-            exit_reason = evaluate_early_exit(item, status, signal, settings)
+            exit_reason = evaluate_early_exit(item, status, signal, settings, now=now)
             if exit_reason and hasattr(broker, "sell_early"):
                 try:
                     sold = broker.sell_early(item["ref"], stake=float(item.get("stake") or 0.0))
@@ -2242,6 +2518,18 @@ def settle_live_trades(
                     if max_flips == 0 or flips_today < max_flips:
                         flip_signals.append({**signal, "_is_flip": True})
                 continue
+            new_sl = recommended_server_stop_loss(item, settings)
+            if new_sl is not None and hasattr(broker, "update_stop_loss"):
+                if broker.update_stop_loss(item["ref"], new_sl):
+                    item["server_stop_loss"] = new_sl
+                    auto_event(
+                        state,
+                        "LIVE_SL_UPDATE",
+                        item["symbol"],
+                        item["side"],
+                        item["stake"],
+                        f"Contract {item['ref']} server Stop Loss tightened to break-even (-{new_sl:.2f}).",
+                    )
             still_pending.append(item)
             continue
         settled_any = True
@@ -2346,7 +2634,12 @@ def open_auto_trades(
     held = list(state.get("portfolio", [])) + list(auto.get("pending_live", []))
     rows = market_rows if market_rows is not None else market_view(settings)
     paused_map = dict(auto.get("symbol_paused_until") or {})
-    picks = pick_entries(rows, held, settings, len(held), now=now, symbol_paused_until=paused_map)
+    loss_cd_map = dict(auto.get("symbol_loss_cooldown_until") or {})
+    merged_pauses = dict(paused_map)
+    for sym, until in loss_cd_map.items():
+        if sym not in merged_pauses or str(until) > str(merged_pauses[sym]):
+            merged_pauses[sym] = until
+    picks = pick_entries(rows, held, settings, len(held), now=now, symbol_paused_until=merged_pauses)
     flip_symbols = {sig["symbol"] for sig in (flip_signals or [])}
     # Ensure flip signals are tagged if already in picks, or appended if room permits
     picked_symbols = {sig["symbol"] for sig in picks}
@@ -2432,7 +2725,8 @@ def open_auto_trades(
                     live_balance = float(account_snapshot["balance"])
             auto["pending_live"].append(
                 {"ref": trade["ref"], "symbol": symbol, "side": side, "stake": exposure,
-                 "opened_at": utc_now_iso(), "position": trade.get("position"), "role": role}
+                 "opened_at": utc_now_iso(), "position": trade.get("position"), "role": role,
+                 "server_stop_loss": trade.get("stop_loss")}
             )
             account_id = (account_snapshot or {}).get("account_id") or (account_snapshot or {}).get("loginid") or ""
             account_type = (account_snapshot or {}).get("account_type") or ""

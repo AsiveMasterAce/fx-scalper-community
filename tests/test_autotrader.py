@@ -808,3 +808,102 @@ def test_today_results_uses_deriv_profit_table_when_synced():
     assert today["gained"] == 0.85
     assert today["lost"] == 1.10
     assert today["net"] == -0.25
+
+
+def test_multiplier_backtest_and_comparison_matrix(client):
+    resp = client.post(
+        "/api/backtests/run",
+        json={
+            "contract_mode": "multiplier",
+            "multiplier": 100,
+            "stake": 1.0,
+            "horizon_bars": 12,
+            "candle_count": 500,
+            "compare_multipliers": True,
+        },
+    )
+    assert resp.status_code == 200
+    bt = server.load_state()["last_backtest"]["candle_backtest"]
+    assert bt["contract_mode"] == "multiplier"
+    assert len(bt["results"]) >= 1
+    ms = bt["results"][0]["multiplier_summary"]
+    assert ms["multiplier"] == 100
+    assert "profit_factor" in ms and "recommended_min_balance" in ms
+    assert ms["verdict"] in {"strong", "borderline", "not_ready"}
+    assert len(bt["multiplier_comparison"]) == 3
+    assert [row["multiplier"] for row in bt["multiplier_comparison"]] == [50, 100, 200]
+    assert bt["recommended_multiplier"] in {50, 100, 200}
+
+
+def test_watch_only_symbols_appear_in_suggestions_but_never_auto_trade():
+    market = [
+        {"symbol": "frxUSDZAR", "decision": "BUY", "auto_trade": False},
+        {"symbol": "frxXAUUSD", "decision": "SELL", "auto_trade": True},
+    ]
+    picks = autotrader.pick_entries(market, [], {"trade_direction": "both", "max_open_positions": 4}, 0)
+    assert [p["symbol"] for p in picks] == ["frxXAUUSD"]
+    assert server.mt5_symbol_name("frxUSDZAR") == "USDZAR"
+    assert server.mt5_symbol_name("frxXAUUSD") == "XAUUSD"
+
+
+def test_smart_guardian_breakeven_structure_flatten_and_ratchet():
+    settings = {
+        "deriv_contract_mode": "multiplier",
+        "active_exit_enabled": True,
+        "early_take_profit_pct": 0,
+        "early_stop_loss_pct": 40,
+        "breakeven_arm_pct": 20,
+        "trailing_profit_enabled": False,
+        "spike_grab_enabled": False,
+        "reversal_exit_enabled": False,
+        "structure_exit_enabled": True,
+        "auto_flatten_before_close_enabled": True,
+        "market_close_hour_utc": 21,
+    }
+    # 1. Peak hits +25% -> server SL tightens to 0.01 (never widens)
+    item = {"symbol": "frxXAUUSD", "side": "BUY", "stake": 1.0, "server_stop_loss": 0.40}
+    status_up = {"is_valid_to_sell": True, "unrealized_profit": 0.25}
+    assert autotrader.evaluate_early_exit(item, status_up, None, settings, now=NOW) is None
+    assert autotrader.recommended_server_stop_loss(item, settings) == 0.01
+    item["server_stop_loss"] = 0.01
+    assert autotrader.recommended_server_stop_loss(item, settings) is None
+
+    # 2. Pulls back to 0.0 -> break-even lock triggers
+    reason_be = autotrader.evaluate_early_exit(item, {"is_valid_to_sell": True, "unrealized_profit": 0.0}, None, settings, now=NOW)
+    assert reason_be and "Break-even lock" in reason_be
+
+    # 3. Structure-break early cut vs healthy pullback
+    loser = {"symbol": "frxXAUUSD", "side": "BUY", "stake": 1.0}
+    intact_sig = {"ema_fast": 3640, "ema_slow": 3630, "price_vs_vwap": "above"}
+    broken_sig = {"ema_fast": 3620, "ema_slow": 3630, "price_vs_vwap": "below"}
+    assert autotrader.evaluate_early_exit(loser, {"is_valid_to_sell": True, "unrealized_profit": -0.20}, intact_sig, settings, now=NOW) is None
+    reason_sb = autotrader.evaluate_early_exit(loser, {"is_valid_to_sell": True, "unrealized_profit": -0.20}, broken_sig, settings, now=NOW)
+    assert reason_sb and "Trend structure broken" in reason_sb
+
+    # 4. End-of-session auto-flatten at 20:55 UTC
+    near_close = datetime(2026, 11, 26, 20, 55, tzinfo=timezone.utc)
+    reason_flat = autotrader.evaluate_early_exit(loser, {"is_valid_to_sell": True, "unrealized_profit": 0.05}, intact_sig, settings, now=near_close)
+    assert reason_flat and "auto-flatten" in reason_flat
+
+    # 5. Daily profit ratchet + per-symbol post-loss cooldown
+    auto = autotrader.default_auto_state()
+    r_settings = {
+        "daily_profit_ratchet_enabled": True,
+        "daily_profit_ratchet_arm": 4.0,
+        "daily_profit_ratchet_keep_pct": 50.0,
+        "symbol_loss_cooldown_minutes": 15,
+    }
+    autotrader.record_close(auto, r_settings, symbol="frxXAUUSD", side="BUY", pnl=4.0, now=NOW, mode="live")
+    assert autotrader.limit_breached(auto, r_settings) == ""
+    autotrader.record_close(auto, r_settings, symbol="frxXAUUSD", side="BUY", pnl=-2.0, now=NOW, mode="live")
+    assert "Daily profit ratchet" in autotrader.limit_breached(auto, r_settings)
+    assert "frxXAUUSD" in auto["symbol_loss_cooldown_until"]
+
+
+def test_analytics_endpoint_returns_symbol_and_hour_metrics(client):
+    resp = client.get("/api/analytics")
+    assert resp.status_code == 200
+    body = resp.get_json()
+    assert "analytics" in body and "today_results" in body
+    assert isinstance(body["analytics"]["by_symbol"], list)
+    assert isinstance(body["analytics"]["by_hour_sast"], list)

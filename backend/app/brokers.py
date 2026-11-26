@@ -54,6 +54,10 @@ class LiveBroker:
         """Sell an open contract early before expiry. Returns {"profit": float, "sold_for": float}."""
         raise BrokerError(f"{self.name} does not support early contract exit.")
 
+    def update_stop_loss(self, ref: str, stop_loss: float) -> bool:
+        """Tighten server-side stop loss on an open contract when supported."""
+        return False
+
     def open_contracts(self) -> list:
         """Fetch currently open live contracts from the broker (for post-deploy recovery)."""
         return []
@@ -226,6 +230,14 @@ class DerivBroker(LiveBroker):
             "contract_id": str(sold.get("contract_id") or ref),
             "raw": sold,
         }
+
+    def update_stop_loss(self, ref: str, stop_loss: float) -> bool:
+        try:
+            self._connected()
+            updated = self.client.update_contract_limit_order(ref, stop_loss=round(float(stop_loss), 2))
+            return bool(updated)
+        except (DerivServiceError, ValueError):
+            return False
 
     def open_contracts(self) -> list:
         from datetime import datetime, timezone
