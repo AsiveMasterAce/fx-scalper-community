@@ -19,6 +19,66 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _epoch_to_iso(value: object) -> Optional[str]:
+    try:
+        epoch = int(value)
+    except (TypeError, ValueError):
+        return None
+    if epoch <= 0:
+        return None
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_profit_table_rows(
+    rows: object,
+    *,
+    account_id: str = "",
+    account_type: str = "",
+    currency: str = "USD",
+) -> list[dict]:
+    """Normalize Deriv profit_table transactions into closed-trade summaries."""
+    if not isinstance(rows, list):
+        return []
+    normalized: list[dict] = []
+    seen_ids: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        buy_price = _safe_float(row.get("buy_price"))
+        sell_price = _safe_float(row.get("sell_price"))
+        closed_at = _epoch_to_iso(row.get("sell_time")) or (
+            str(row.get("closed_at")).strip() if row.get("closed_at") else None
+        )
+        if buy_price is None or sell_price is None or not closed_at:
+            continue
+        contract_id = str(row.get("contract_id") or row.get("transaction_id") or "").strip()
+        if contract_id:
+            if contract_id in seen_ids:
+                continue
+            seen_ids.add(contract_id)
+        pnl = round(sell_price - buy_price, 2)
+        symbol = str(row.get("symbol") or row.get("underlying_symbol") or "").strip()
+        if not symbol and row.get("shortcode"):
+            parts = str(row["shortcode"]).split("_")
+            if len(parts) >= 2:
+                symbol = parts[1].strip()
+        normalized.append(
+            {
+                "contract_id": contract_id,
+                "closed_at": closed_at,
+                "symbol": symbol,
+                "buy_price": round(buy_price, 2),
+                "sell_price": round(sell_price, 2),
+                "pnl": pnl,
+                "account_id": account_id,
+                "account_type": account_type,
+                "currency": currency,
+                "mode": "live",
+            }
+        )
+    return normalized
+
+
 def _safe_float(value: object) -> Optional[float]:
     if value is None or value == "":
         return None
@@ -420,11 +480,14 @@ class DerivCommunityClient:
         currency: str,
         basis: str = "stake",
         multiplier: Optional[int] = None,
+        stop_loss: Optional[float] = None,
+        take_profit: Optional[float] = None,
     ) -> dict:
         ctype = str(contract_type).strip().upper()
+        stake = float(amount)
         payload: dict = {
             "proposal": 1,
-            "amount": float(amount),
+            "amount": stake,
             "basis": basis,
             "contract_type": ctype,
             "currency": str(currency).strip().upper(),
@@ -432,17 +495,42 @@ class DerivCommunityClient:
         }
         if ctype in {"MULTUP", "MULTDOWN"}:
             payload["multiplier"] = int(multiplier or 100)
+            limit_order: dict = {}
+            if stop_loss is not None:
+                sl_val = round(float(stop_loss), 2)
+                max_sl = round(stake - 0.01, 2) if stake > 0.01 else round(stake, 2)
+                if 0 < sl_val <= max_sl:
+                    limit_order["stop_loss"] = sl_val
+            if take_profit is not None:
+                tp_val = round(float(take_profit), 2)
+                if tp_val > 0:
+                    limit_order["take_profit"] = tp_val
+            if limit_order:
+                payload["limit_order"] = limit_order
         else:
             payload["duration"] = int(duration or 5)
             payload["duration_unit"] = str(duration_unit or "t").strip().lower()
+
+        def _send_with_symbol_fallback(req: dict) -> dict:
+            try:
+                return self.send(req).get("proposal") or {}
+            except DerivServiceError as exc:
+                if "underlying_symbol" not in str(exc):
+                    raise
+                fallback = dict(req)
+                fallback["symbol"] = fallback.pop("underlying_symbol")
+                return self.send(fallback).get("proposal") or {}
+
         try:
-            return self.send(payload).get("proposal") or {}
+            return _send_with_symbol_fallback(payload)
         except DerivServiceError as exc:
-            if "underlying_symbol" not in str(exc):
-                raise
-            fallback = dict(payload)
-            fallback["symbol"] = fallback.pop("underlying_symbol")
-            return self.send(fallback).get("proposal") or {}
+            err_lower = str(exc).lower()
+            if "limit_order" in payload and any(
+                token in err_lower for token in ("limit_order", "stop_loss", "stop loss", "take_profit", "take profit")
+            ):
+                retry_payload = {k: v for k, v in payload.items() if k != "limit_order"}
+                return _send_with_symbol_fallback(retry_payload)
+            raise
 
     def buy(self, proposal_id: str, price: float) -> dict:
         return self.send({"buy": proposal_id, "price": float(price)}).get("buy") or {}
@@ -515,6 +603,8 @@ class DerivBalanceSyncService:
             "last_synced_at": None,
             "last_update_source": None,
             "last_error": "",
+            "profit_table_synced": False,
+            "recent_closed_trades": [],
         }
 
     def _build_client(self, settings: dict) -> DerivCommunityClient:
@@ -645,6 +735,9 @@ class DerivBalanceSyncService:
                 self._state["connected"] = True
                 if self._state.get("api_status") in {"unconfigured", "disconnected", "error"}:
                     self._state["api_status"] = "connected"
+            if isinstance(snapshot.get("recent_closed_trades"), list):
+                self._state["recent_closed_trades"] = list(snapshot["recent_closed_trades"])
+                self._state["profit_table_synced"] = True
             state_copy = dict(self._state)
         self._emit_update(state_copy)
         return state_copy
@@ -660,6 +753,16 @@ class DerivBalanceSyncService:
                 snapshot = client.refresh_account_snapshot(update_source=source)
             else:
                 snapshot["update_source"] = source
+            try:
+                rows = client.get_profit_table(limit=50)
+                snapshot["recent_closed_trades"] = normalize_profit_table_rows(
+                    rows,
+                    account_id=str(snapshot.get("account_id") or snapshot.get("loginid") or ""),
+                    account_type=str(snapshot.get("account_type") or ""),
+                    currency=str(snapshot.get("currency") or "USD"),
+                )
+            except Exception:
+                pass
             self.record_snapshot(snapshot, source=source)
             return snapshot
         except DerivServiceError as exc:
@@ -803,6 +906,10 @@ class DerivBalanceSyncService:
 
                 if client.ws is not None:
                     client.ws.settimeout(self._recv_timeout)
+                    try:
+                        client.ws.send(json.dumps({"profit_table": 1, "description": 1, "limit": 50}))
+                    except Exception:
+                        pass
                 last_ping = time.monotonic()
 
                 while not stop_event.is_set():
@@ -825,7 +932,24 @@ class DerivBalanceSyncService:
                     if not isinstance(message, dict):
                         continue
                     if "error" in message:
+                        if message.get("msg_type") == "profit_table":
+                            continue
                         raise DerivServiceError(message["error"].get("message", "Deriv balance stream error."))
+                    if message.get("msg_type") == "profit_table" and isinstance(message.get("profit_table"), dict):
+                        txns = message["profit_table"].get("transactions")
+                        with self._lock:
+                            if self._signature != signature or stop_event.is_set():
+                                return
+                            self._state["recent_closed_trades"] = normalize_profit_table_rows(
+                                txns,
+                                account_id=str(self._state.get("account_id") or account_id),
+                                account_type=str(self._state.get("account_type") or account_type),
+                                currency=str(self._state.get("currency") or currency or "USD"),
+                            )
+                            self._state["profit_table_synced"] = True
+                            state_copy = dict(self._state)
+                        self._emit_update(state_copy)
+                        continue
                     if message.get("msg_type") == "balance" and isinstance(message.get("balance"), dict):
                         bal = message["balance"]
                         new_balance = _safe_float(bal.get("balance"))
@@ -846,6 +970,10 @@ class DerivBalanceSyncService:
                             self._state["last_error"] = ""
                             state_copy = dict(self._state)
                         self._emit_update(state_copy)
+                        try:
+                            client.ws.send(json.dumps({"profit_table": 1, "description": 1, "limit": 50}))
+                        except Exception:
+                            pass
             except Exception as exc:
                 if stop_event.is_set():
                     return

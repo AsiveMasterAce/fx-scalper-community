@@ -3,10 +3,11 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 import threading
 from copy import deepcopy
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 from uuid import uuid4
@@ -20,6 +21,7 @@ from app.deriv_service import (
     DerivBalanceSyncService,
     DerivCommunityClient,
     DerivServiceError,
+    normalize_profit_table_rows,
 )
 from app.market_data import (
     DEFAULT_GRANULARITY,
@@ -34,6 +36,7 @@ from app.autotrader import (
     default_auto_state,
     due_positions,
     evaluate_early_exit,
+    is_insufficient_balance_error,
     paper_pnl,
     parse_market_closed_until,
     performance,
@@ -1162,6 +1165,118 @@ def public_settings(settings: dict) -> dict:
     }
 
 
+SAST_TZ = timezone(timedelta(hours=2))
+_EVENT_PNL_PATTERNS = (
+    re.compile(r"P&L\s*([+-]?\d+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"\bsettled\s+([+-]?\d+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"\bclosed early\b.*?\bfor\s+([+-]?\d+(?:\.\d+)?)", re.IGNORECASE),
+    re.compile(r"\bclosed(?:\s+early)?\s+manually\s+([+-]?\d+(?:\.\d+)?)", re.IGNORECASE),
+)
+
+
+def _sast_date_key(value: object) -> str:
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        return dt.astimezone(SAST_TZ).date().isoformat()
+    try:
+        dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(SAST_TZ).date().isoformat()
+
+
+def parse_event_pnl(entry: dict) -> Optional[float]:
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("pnl") is not None and entry.get("pnl") != "":
+        try:
+            return round(float(entry["pnl"]), 2)
+        except (TypeError, ValueError):
+            pass
+    note = str(entry.get("note") or "")
+    for pattern in _EVENT_PNL_PATTERNS:
+        match = pattern.search(note)
+        if match:
+            try:
+                return round(float(match.group(1)), 2)
+            except ValueError:
+                continue
+    return None
+
+
+def compute_today_results(
+    state: dict,
+    broker_sync: Optional[dict] = None,
+    now: Optional[datetime] = None,
+) -> dict:
+    """Summarize closed-trade P&L for today in SAST, including live Deriv account settlements."""
+    today = _sast_date_key(now or utcnow())
+    sync = broker_sync if isinstance(broker_sync, dict) else {}
+    live_pnls: list[float] = []
+    practice_pnls: list[float] = []
+    used_deriv_profit_table = False
+
+    if sync.get("profit_table_synced") and not sync.get("account_mode_mismatch"):
+        used_deriv_profit_table = True
+        for row in sync.get("recent_closed_trades") or []:
+            if not isinstance(row, dict):
+                continue
+            if _sast_date_key(row.get("closed_at")) != today:
+                continue
+            pnl = parse_event_pnl(row)
+            if pnl is not None:
+                live_pnls.append(pnl)
+
+    history = state.get("trade_history") or []
+    practice_types = {"AUTO_CLOSE", "PAPER_CLOSE", "REBALANCE_CLOSE"}
+    for entry in history:
+        if not isinstance(entry, dict) or _sast_date_key(entry.get("timestamp")) != today:
+            continue
+        etype = str(entry.get("type") or "").upper()
+        if etype in practice_types:
+            pnl = parse_event_pnl(entry)
+            if pnl is not None:
+                practice_pnls.append(pnl)
+        elif etype == "LIVE_SETTLED" and not used_deriv_profit_table:
+            pnl = parse_event_pnl(entry)
+            if pnl is not None:
+                live_pnls.append(pnl)
+
+    if not used_deriv_profit_table and not live_pnls:
+        auto = state.get("auto_trader") or {}
+        for row in auto.get("closed_trades") or []:
+            if not isinstance(row, dict):
+                continue
+            if str(row.get("mode") or "").strip().lower() != "live":
+                continue
+            if _sast_date_key(row.get("closed_at")) != today:
+                continue
+            pnl = parse_event_pnl(row)
+            if pnl is not None:
+                live_pnls.append(pnl)
+
+    all_pnls = live_pnls + practice_pnls
+    gained = round(sum(p for p in all_pnls if p > 0), 2)
+    lost = round(abs(sum(p for p in all_pnls if p < 0)), 2)
+    return {
+        "date_sast": today,
+        "gained": gained,
+        "lost": lost,
+        "net": round(gained - lost, 2),
+        "wins": sum(1 for p in all_pnls if p > 0),
+        "losses": sum(1 for p in all_pnls if p < 0),
+        "closed": len(all_pnls),
+        "live_closed": len(live_pnls),
+        "practice_closed": len(practice_pnls),
+        "source": "deriv_live" if used_deriv_profit_table else "local",
+        "account_id": str(sync.get("account_id") or ""),
+        "account_type": str(sync.get("account_type") or ""),
+        "currency": str(sync.get("currency") or "USD"),
+    }
+
+
 def bootstrap_payload(state: dict) -> dict:
     settings = state.get("settings", {})
     state["portfolio"] = refresh_portfolio_prices(state.get("portfolio", []), settings)
@@ -1200,6 +1315,7 @@ def bootstrap_payload(state: dict) -> dict:
         "last_backtest": state.get("last_backtest"),
         "last_broker_status": state.get("last_broker_status"),
         "broker_sync": broker_sync,
+        "today_results": compute_today_results(state, broker_sync),
         "last_scan": state.get("last_scan"),
         "auto_trader": auto,
         "auto_performance": performance(auto.get("closed_trades") or []),
@@ -1629,6 +1745,16 @@ def broker_test():
     try:
         snapshot = client.connect()
         active_symbols = client.get_active_symbols()
+        try:
+            pt_rows = client.get_profit_table(limit=50)
+            snapshot["recent_closed_trades"] = normalize_profit_table_rows(
+                pt_rows,
+                account_id=str(snapshot.get("account_id") or snapshot.get("loginid") or ""),
+                account_type=str(snapshot.get("account_type") or ""),
+                currency=str(snapshot.get("currency") or "USD"),
+            )
+        except Exception:
+            pass
         status = sync_broker_snapshot(
             state,
             snapshot,
@@ -2242,6 +2368,16 @@ def open_auto_trades(
             continue
         if auto["mode"] == "live":
             stake = resolve_live_stake(settings, live_balance)
+            if live_balance is not None and live_balance < stake:
+                reason = (
+                    f"Insufficient balance ({live_balance:.2f} < {stake:.2f} stake). "
+                    "Auto-trading halted until balance is topped up or stake is lowered."
+                )
+                auto["last_error"] = reason
+                if not auto.get("halted_reason"):
+                    auto_event(state, "AUTO_HALT", symbol, side, stake, reason)
+                auto["halted_reason"] = reason
+                break
             anchor_scalp = bool(settings.get("anchor_scalp_enabled", False))
             has_existing_symbol = any(row.get("symbol") == symbol for row in auto.get("pending_live", []))
             role = ("scalp" if has_existing_symbol else "anchor") if anchor_scalp else ""
@@ -2264,14 +2400,24 @@ def open_auto_trades(
                 if reopen_iso:
                     paused_map[symbol] = reopen_iso
                     auto["symbol_paused_until"] = paused_map
-                duration = settings.get("live_trade_duration", 5)
-                unit = settings.get("live_trade_duration_unit", "t")
-                units = {"t": "ticks", "s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
+                if is_mult:
+                    context = f"{int(settings.get('deriv_multiplier', 100))}x Multiplier"
+                else:
+                    duration = settings.get("live_trade_duration", 5)
+                    unit = settings.get("live_trade_duration_unit", "t")
+                    units = {"t": "ticks", "s": "seconds", "m": "minutes", "h": "hours", "d": "days"}
+                    context = f"{duration} {units.get(str(unit), unit)}"
                 pause_suffix = f" Paused {symbol} until {reopen_iso}." if reopen_iso else ""
                 auto_event(
                     state, "AUTO_ERROR", symbol, side, stake,
-                    f"Live trade rejected using {duration} {units.get(str(unit), unit)}: {exc}{pause_suffix}",
+                    f"Live trade rejected using {context}: {exc}{pause_suffix}",
                 )
+                if is_insufficient_balance_error(str(exc)):
+                    halt_msg = f"Insufficient balance: {exc}"
+                    if not auto.get("halted_reason"):
+                        auto_event(state, "AUTO_HALT", symbol, side, stake, halt_msg)
+                    auto["halted_reason"] = halt_msg
+                    break
                 continue
             exposure = trade["price"]
             account_snapshot = trade.get("account") if isinstance(trade.get("account"), dict) else None
@@ -2294,9 +2440,11 @@ def open_auto_trades(
             flip_tag = " [Stop-and-Reverse flip]" if is_flip else ""
             role_tag = f" [{role.title()}]" if role else ""
             clamp_tag = f" [Trimmed to {clamped_dur}{clamped_unit} before close]" if was_clamped else ""
+            sl_val = trade.get("stop_loss")
+            sl_tag = f" [Server SL -{float(sl_val):.2f}]" if sl_val else ""
             note = (
                 f"Live {trade.get('contract_type', '')} via {broker.name}, "
-                f"contract {trade['ref'] or 'pending'}.{account_tag}{role_tag}{clamp_tag}{flip_tag}"
+                f"contract {trade['ref'] or 'pending'}.{account_tag}{role_tag}{clamp_tag}{sl_tag}{flip_tag}"
             )
             if is_flip:
                 auto["flips_today"] = int(auto.get("flips_today") or 0) + 1
@@ -2450,7 +2598,15 @@ def set_auto_running(running: bool, mode: str = "paper") -> dict:
         was_running = bool(auto["running"])
         auto["running"] = running
         if running:
-            auto.update({"mode": mode, "started_at": utc_now_iso(), "last_error": ""})
+            auto.update(
+                {
+                    "mode": mode,
+                    "started_at": utc_now_iso(),
+                    "last_error": "",
+                    "halted_reason": "",
+                    "paused_reason": "",
+                }
+            )
             auto_event(state, "AUTO_START", note=f"Auto-trader started in {mode} mode.")
         elif was_running:
             auto_event(state, "AUTO_STOP", note=f"Auto-trader stopped ({auto.get('mode', 'paper')} mode).")

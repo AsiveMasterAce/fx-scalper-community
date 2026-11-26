@@ -253,16 +253,39 @@ def parse_market_closed_until(error_message: str, now: datetime) -> Optional[str
     return iso(reopen)
 
 
+def is_insufficient_balance_error(error_message: str) -> bool:
+    """Detect broker rejections caused by insufficient account balance."""
+    msg = str(error_message or "").lower()
+    return any(
+        needle in msg
+        for needle in (
+            "insufficient",
+            "not enough money",
+            "balance is too low",
+            "not enough balance",
+        )
+    )
+
+
 def resolve_live_stake(settings: dict, balance: Optional[float]) -> float:
-    """Resolve live stake: fixed live_trade_stake, or % of live balance clamped to [min, max]."""
+    """Resolve live stake: fixed live_trade_stake, or % of live balance clamped to [min, max].
+
+    Deriv Multiplier contracts require at least 1.00 stake, so enforce a 1.00 floor
+    when broker_provider is deriv and deriv_contract_mode is multiplier.
+    """
+    is_deriv_mult = (
+        str(settings.get("broker_provider") or "deriv").strip().lower() == "deriv"
+        and str(settings.get("deriv_contract_mode") or "rise_fall").strip().lower() == "multiplier"
+    )
+    floor = 1.0 if is_deriv_mult else 0.35
     base = float(settings.get("live_trade_stake", 1.0))
     if not settings.get("dynamic_stake_enabled", False):
-        return round(max(0.35, base), 2)
+        return round(max(floor, base), 2)
     bal = _safe_float(balance)
     if bal is None or bal <= 0:
-        return round(max(0.35, base), 2)
+        return round(max(floor, base), 2)
     pct = float(settings.get("dynamic_stake_pct") or 2.0)
-    low = max(0.35, float(settings.get("dynamic_stake_min") or 0.50))
+    low = max(floor, float(settings.get("dynamic_stake_min") or 0.50))
     high = max(low, float(settings.get("dynamic_stake_max") or 5.0))
     raw = bal * (pct / 100.0)
     return round(max(low, min(high, raw)), 2)
@@ -384,6 +407,9 @@ def in_trading_hours(now: datetime, start: object, end: object) -> bool:
 
 def blocking_reason(auto: dict, settings: dict, now: datetime) -> Tuple[str, bool]:
     """Why no new trade may open right now, and whether that halts trading for the rest of the day."""
+    existing_halt = str(auto.get("halted_reason") or "").strip()
+    if existing_halt:
+        return existing_halt, True
     reason = limit_breached(auto, settings)
     if reason:
         return reason, True

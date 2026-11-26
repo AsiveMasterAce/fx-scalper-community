@@ -456,8 +456,21 @@ function activityAmountLabel(entry) {
   return 'Recorded amount'
 }
 function activityPnl(entry) {
-  const match = String(entry?.note || '').match(/P&L\s*([+-]?\d+(?:\.\d+)?)/i)
-  return match ? Number(match[1]) : null
+  if (entry?.pnl !== null && entry?.pnl !== undefined && entry?.pnl !== '' && Number.isFinite(Number(entry.pnl))) {
+    return Number(entry.pnl)
+  }
+  const note = String(entry?.note || '')
+  const patterns = [
+    /P&L\s*([+-]?\d+(?:\.\d+)?)/i,
+    /\bsettled\s+([+-]?\d+(?:\.\d+)?)/i,
+    /\bclosed early\b.*?\bfor\s+([+-]?\d+(?:\.\d+)?)/i,
+    /\bclosed(?:\s+early)?\s+manually\s+([+-]?\d+(?:\.\d+)?)/i,
+  ]
+  for (const regex of patterns) {
+    const match = note.match(regex)
+    if (match) return Number(match[1])
+  }
+  return null
 }
 function activityOutcome(entry) {
   const pnl = activityPnl(entry)
@@ -479,6 +492,21 @@ function sastDateKey(value) {
   }).format(date)
 }
 const todayResults = computed(() => {
+  const serverToday = bootstrapData.value.today_results
+  if (serverToday && typeof serverToday === 'object' && typeof serverToday.closed === 'number') {
+    return {
+      gained: Number(serverToday.gained || 0),
+      lost: Number(serverToday.lost || 0),
+      net: Number(serverToday.net || 0),
+      wins: Number(serverToday.wins || 0),
+      losses: Number(serverToday.losses || 0),
+      closed: Number(serverToday.closed || 0),
+      liveClosed: Number(serverToday.live_closed || 0),
+      practiceClosed: Number(serverToday.practice_closed || 0),
+      source: serverToday.source || 'local',
+      accountId: serverToday.account_id || '',
+    }
+  }
   const today = sastDateKey(new Date())
   const closedTypes = new Set(['AUTO_CLOSE', 'PAPER_CLOSE', 'REBALANCE_CLOSE', 'LIVE_SETTLED'])
   const results = tradeHistory.value
@@ -494,6 +522,10 @@ const todayResults = computed(() => {
     wins: results.filter((pnl) => pnl > 0).length,
     losses: results.filter((pnl) => pnl < 0).length,
     closed: results.length,
+    liveClosed: 0,
+    practiceClosed: 0,
+    source: 'local',
+    accountId: '',
   }
 })
 function friendlySystemError(message) {
@@ -554,6 +586,57 @@ const brokerBalanceLabel = computed(() => {
     return 'Unavailable'
   }
   return formatBrokerMoney(brokerBalanceValue.value, brokerBalanceCurrency.value)
+})
+const effectiveLiveStake = computed(() => {
+  const isDerivMult =
+    String(settingsForm.broker_provider || 'deriv').toLowerCase() === 'deriv' &&
+    String(settingsForm.deriv_contract_mode || 'rise_fall').toLowerCase() === 'multiplier'
+  const floor = isDerivMult ? 1.0 : 0.35
+  const base = Math.max(floor, Number(settingsForm.live_trade_stake) || 1.0)
+  if (!settingsForm.dynamic_stake_enabled || brokerBalanceValue.value === null || brokerBalanceValue.value <= 0) {
+    return Math.round(base * 100) / 100
+  }
+  const pct = Number(settingsForm.dynamic_stake_pct) || 2.0
+  const low = Math.max(floor, Number(settingsForm.dynamic_stake_min) || 0.5)
+  const high = Math.max(low, Number(settingsForm.dynamic_stake_max) || 5.0)
+  const raw = brokerBalanceValue.value * (pct / 100)
+  return Math.round(Math.max(low, Math.min(high, raw)) * 100) / 100
+})
+const liveStakeGuardWarnings = computed(() => {
+  const warnings = []
+  const stake = effectiveLiveStake.value
+  const balance = brokerBalanceValue.value
+  if (
+    settingsForm.deriv_contract_mode === 'multiplier' &&
+    ((!settingsForm.dynamic_stake_enabled && Number(settingsForm.live_trade_stake) < 1) ||
+      (settingsForm.dynamic_stake_enabled && Number(settingsForm.dynamic_stake_min) < 1))
+  ) {
+    warnings.push('Deriv Multipliers require at least 1.00 stake — the bot will automatically enforce a 1.00 minimum.')
+  }
+  if (balance !== null && !Number.isNaN(balance)) {
+    if (balance < stake) {
+      warnings.push(
+        `Insufficient Deriv balance (${balance.toFixed(2)} ${brokerBalanceCurrency.value}) for a ${stake.toFixed(2)} stake. Switch to Demo or top up before starting live trading.`,
+      )
+    } else if (balance > 0 && stake / balance > 0.1) {
+      const pct = Math.round((stake / balance) * 100)
+      warnings.push(
+        `High risk: ${stake.toFixed(2)} per trade is ${pct}% of your ${balance.toFixed(2)} balance (a few losses in a row can wipe the account).`,
+      )
+    }
+  }
+  return warnings
+})
+const trailingConflictWarning = computed(() => {
+  if (
+    settingsForm.active_exit_enabled &&
+    settingsForm.trailing_profit_enabled &&
+    Number(settingsForm.early_take_profit_pct) > 0 &&
+    Number(settingsForm.early_take_profit_pct) <= Number(settingsForm.trailing_arm_pct)
+  ) {
+    return `Take profit early (+${settingsForm.early_take_profit_pct}%) will close winning trades before Trailing Profit Lock (+${settingsForm.trailing_arm_pct}%) can activate. Set Take profit early to 0 to let winners trail.`
+  }
+  return ''
 })
 const brokerApiStatusLabel = computed(() => {
   const status = brokerSync.value?.api_status
@@ -858,14 +941,17 @@ function applyPreset(name) {
       early_take_profit_pct: 45,
       early_stop_loss_pct: 40,
       spike_grab_enabled: true,
-      spike_grab_min_profit_pct: 22,
+      spike_grab_min_profit_pct: 25,
       trailing_profit_enabled: true,
       trailing_arm_pct: 28,
       trailing_pullback_pct: 10,
       reversal_exit_enabled: true,
       guardian_check_interval_seconds: 10,
       stop_and_reverse_enabled: false,
+      max_open_positions: 2,
       max_positions_per_symbol: 1,
+      max_loss_streak: 2,
+      loss_cooldown_minutes: 10,
       anchor_scalp_enabled: false,
       mtf_confirm_enabled: true,
       mtf_granularity: 900,
@@ -879,26 +965,32 @@ function applyPreset(name) {
     Object.assign(settingsForm, {
       risk_profile: 'balanced',
       trade_direction: 'both',
+      deriv_contract_mode: 'multiplier',
+      deriv_multiplier: 100,
+      live_trade_stake: Math.max(1, Number(settingsForm.live_trade_stake) || 1),
+      dynamic_stake_min: Math.max(1, Number(settingsForm.dynamic_stake_min) || 1),
       auto_scan_interval_seconds: 60,
       active_exit_enabled: true,
-      early_take_profit_pct: 55,
-      early_stop_loss_pct: 45,
+      early_take_profit_pct: 0,
+      early_stop_loss_pct: 40,
       spike_grab_enabled: true,
-      spike_grab_min_profit_pct: 25,
+      spike_grab_min_profit_pct: 45,
       trailing_profit_enabled: true,
       trailing_arm_pct: 30,
       trailing_pullback_pct: 10,
       reversal_exit_enabled: true,
       guardian_check_interval_seconds: 10,
-      stop_and_reverse_enabled: true,
-      max_flips_per_day: 3,
-      max_positions_per_symbol: 3,
-      scale_in_min_profit_pct: 15,
+      stop_and_reverse_enabled: false,
+      max_flips_per_day: 2,
+      max_open_positions: 2,
+      max_positions_per_symbol: 1,
+      max_loss_streak: 3,
+      scale_in_min_profit_pct: 20,
       scale_in_cooldown_minutes: 5,
-      anchor_scalp_enabled: true,
+      anchor_scalp_enabled: false,
       scalp_duration: 30,
       scalp_duration_unit: 'm',
-      scalp_take_profit_pct: 30,
+      scalp_take_profit_pct: 0,
       mtf_confirm_enabled: true,
       mtf_granularity: 900,
       auto_clamp_duration_enabled: true,
@@ -907,9 +999,9 @@ function applyPreset(name) {
       live_trade_duration_unit: 'h',
       trading_hours_start: 9,
       trading_hours_end: 21,
-      loss_cooldown_minutes: 5,
+      loss_cooldown_minutes: 10,
     })
-    addToast('Profit Maximizer (Gold) preset loaded — review and click Save Settings.', 'info')
+    addToast('Profit Maximizer (Gold · Multipliers) preset loaded — review and click Save Settings.', 'info')
   } else if (name === 'scalper') {
     Object.assign(settingsForm, {
       risk_profile: 'aggressive',
@@ -1629,6 +1721,14 @@ onMounted(fetchBootstrap)
                 <span class="ux-pill active">{{ settingsForm.live_trade_currency }} {{ settingsForm.live_trade_stake }} · {{ settingsForm.deriv_contract_mode === 'multiplier' ? (settingsForm.deriv_multiplier + 'x Multiplier') : (settingsForm.live_trade_duration + settingsForm.live_trade_duration_unit) }}</span>
               </summary>
               <div class="ux-card-body">
+                <div
+                  v-for="(warn, idx) in liveStakeGuardWarnings"
+                  :key="idx"
+                  class="status-banner error compact-banner"
+                  style="margin-bottom: 12px;"
+                >
+                  {{ warn }}
+                </div>
                 <div class="form-grid">
                   <div class="field full-span">
                     <label class="checkbox-row">
@@ -1748,15 +1848,21 @@ onMounted(fetchBootstrap)
                     </label>
                   </div>
                   <template v-if="settingsForm.active_exit_enabled">
+                    <div
+                      v-if="trailingConflictWarning"
+                      class="field full-span"
+                    >
+                      <div class="status-banner error compact-banner">{{ trailingConflictWarning }}</div>
+                    </div>
                     <div class="field">
                       <label>Take profit early at (%)</label>
                       <input v-model.number="settingsForm.early_take_profit_pct" class="input" type="number" min="0" max="500" step="1" />
-                      <small class="field-help">Banks profit early and frees the slot. 0 = off.</small>
+                      <small class="field-help">Banks profit early and frees the slot. 0 = off (recommended when trailing winners).</small>
                     </div>
                     <div class="field">
                       <label>Cut loss early at (%)</label>
                       <input v-model.number="settingsForm.early_stop_loss_pct" class="input" type="number" min="0" max="100" step="1" />
-                      <small class="field-help">Saves part of your stake instead of losing 100%. 0 = off.</small>
+                      <small class="field-help">Saves part of your stake instead of losing 100%. On Deriv Multipliers, also sent to Deriv as a server-side Stop Loss. 0 = off.</small>
                     </div>
                     <div class="field">
                       <label>Check live profit every (seconds)</label>
@@ -2599,7 +2705,10 @@ onMounted(fetchBootstrap)
         <article v-show="tab === 'signals'" class="card section-card today-results-card">
           <div class="section-head">
             <h2>Today’s Results</h2>
-            <p>Closed-trade results for today in South African time.</p>
+            <p v-if="todayResults.source === 'deriv_live' && todayResults.accountId">
+              Closed-trade results for today in South African time (synced with Deriv {{ todayResults.accountId }}).
+            </p>
+            <p v-else>Closed-trade results for today in South African time (live and practice trades).</p>
           </div>
           <div class="section-body today-results-grid">
             <div class="today-result profit">

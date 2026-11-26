@@ -587,3 +587,224 @@ def test_deriv_multiplier_proposal_omits_duration_and_sets_multiplier():
     assert sent[0]["contract_type"] == "MULTUP"
     assert sent[0]["multiplier"] == 200
     assert "duration" not in sent[0] and "duration_unit" not in sent[0]
+    assert "limit_order" not in sent[0]
+
+
+def test_deriv_multiplier_proposal_sends_limit_order_and_falls_back():
+    from app.deriv_service import DerivCommunityClient, DerivServiceError
+
+    sent = []
+    client = DerivCommunityClient(app_id="1089", token="fake")
+    client.send = lambda payload, **kw: (sent.append(payload), {"proposal": {"id": "p2", "ask_price": 1.0}})[1]
+    client.propose(
+        symbol="frxXAUUSD",
+        contract_type="MULTDOWN",
+        amount=1.0,
+        currency="USD",
+        multiplier=100,
+        stop_loss=0.4,
+        take_profit=2.0,
+    )
+    assert sent[0]["limit_order"] == {"stop_loss": 0.4, "take_profit": 2.0}
+
+    # If Deriv rejects limit_order validation (e.g. minimum stop_loss on a tiny stake), retry cleanly without limit_order
+    attempts = []
+
+    def send_reject_sl(payload, **kw):
+        attempts.append(payload)
+        if "limit_order" in payload:
+            raise DerivServiceError("Invalid stop_loss in limit_order.")
+        return {"proposal": {"id": "p3", "ask_price": 1.0}}
+
+    client.send = send_reject_sl
+    prop = client.propose(
+        symbol="frxXAUUSD",
+        contract_type="MULTUP",
+        amount=1.0,
+        currency="USD",
+        multiplier=100,
+        stop_loss=0.4,
+    )
+    assert prop["id"] == "p3"
+    assert len(attempts) == 2
+    assert "limit_order" in attempts[0] and "limit_order" not in attempts[1]
+
+
+def test_deriv_broker_multiplier_attaches_server_stop_loss_from_settings():
+    from app.brokers import DerivBroker
+
+    broker = DerivBroker(
+        {
+            "deriv_app_id": "1089",
+            "deriv_token": "fake",
+            "deriv_contract_mode": "multiplier",
+            "deriv_multiplier": 100,
+            "active_exit_enabled": True,
+            "early_stop_loss_pct": 40,
+            "early_take_profit_pct": 0,
+        }
+    )
+    broker.account = {"account_id": "DOT1", "balance": 100.0, "currency": "USD"}
+    captured = {}
+
+    def fake_propose(**kwargs):
+        captured.update(kwargs)
+        return {"id": "prop-1", "ask_price": 1.0}
+
+    broker.client.propose = fake_propose
+    broker.client.buy = lambda pid, price: {"contract_id": 777, "buy_price": 1.0, "balance_after": 99.0}
+    broker.client.refresh_account_snapshot = lambda **kw: {"account_id": "DOT1", "balance": 99.0, "currency": "USD"}
+
+    trade = broker.open_trade(symbol="frxXAUUSD", side="SELL", amount=1.0)
+    assert captured["contract_type"] == "MULTDOWN"
+    assert captured["stop_loss"] == 0.4
+    assert captured["take_profit"] is None
+    assert trade["stop_loss"] == 0.4
+
+
+def test_resolve_live_stake_enforces_multiplier_minimum_floor():
+    mult_dyn = {
+        "broker_provider": "deriv",
+        "deriv_contract_mode": "multiplier",
+        "live_trade_stake": 0.5,
+        "dynamic_stake_enabled": True,
+        "dynamic_stake_pct": 2.0,
+        "dynamic_stake_min": 0.50,
+        "dynamic_stake_max": 5.0,
+    }
+    assert autotrader.resolve_live_stake(mult_dyn, 3.68) == 1.0
+    assert autotrader.resolve_live_stake({**mult_dyn, "dynamic_stake_enabled": False}, 3.68) == 1.0
+    assert autotrader.resolve_live_stake(mult_dyn, 100.0) == 2.0
+
+
+def test_live_loop_halts_on_insufficient_balance_without_spam(client, monkeypatch):
+    from app.brokers import BrokerError
+
+    calls = {"open": 0}
+
+    class InsufficientBroker(FakeBroker):
+        def open_trade(self, *, symbol, side, amount, **options):
+            calls["open"] += 1
+            raise BrokerError("Your account balance is insufficient to buy this contract.")
+
+    monkeypatch.setattr(server, "live_broker_from_settings", lambda settings: InsufficientBroker())
+    client.post(
+        "/api/config",
+        json={
+            "live_trading_enabled": True,
+            "live_trade_stake": 1.10,
+            "deriv_contract_mode": "multiplier",
+            "deriv_multiplier": 100,
+        },
+    )
+    assert client.post("/api/auto/start", json={"mode": "live"}).status_code == 200
+    auto1 = server.auto_trade_tick(now=NOW)
+    assert calls["open"] == 1
+    assert "insufficient" in auto1["halted_reason"].lower()
+
+    # Next tick must stay halted and NOT spam open_trade again
+    auto2 = server.auto_trade_tick(now=NOW + timedelta(minutes=1))
+    assert calls["open"] == 1
+    assert "insufficient" in auto2["halted_reason"].lower()
+
+    history = server.load_state()["trade_history"]
+    err_events = [row for row in history if row["type"] == "AUTO_ERROR"]
+    assert len(err_events) == 1
+    assert "100x Multiplier" in err_events[0]["note"]
+    assert "minutes" not in err_events[0]["note"]
+    assert any(row["type"] == "AUTO_HALT" for row in history)
+
+    # Restarting auto-trader clears halted_reason
+    restarted = client.post("/api/auto/start", json={"mode": "live"}).get_json()["auto_trader"]
+    assert restarted["halted_reason"] == ""
+
+
+def test_live_loop_prechecks_known_balance_before_calling_broker(client, monkeypatch):
+    calls = {"open": 0}
+
+    class CountingBroker(FakeBroker):
+        def open_trade(self, *, symbol, side, amount, **options):
+            calls["open"] += 1
+            return super().open_trade(symbol=symbol, side=side, amount=amount, **options)
+
+    monkeypatch.setattr(server, "live_broker_from_settings", lambda settings: CountingBroker())
+    monkeypatch.setattr(server, "_current_live_balance", lambda state: 0.38)
+    client.post(
+        "/api/config",
+        json={
+            "live_trading_enabled": True,
+            "live_trade_stake": 1.0,
+            "deriv_contract_mode": "multiplier",
+        },
+    )
+    assert client.post("/api/auto/start", json={"mode": "live"}).status_code == 200
+    auto = server.auto_trade_tick(now=NOW)
+    assert calls["open"] == 0
+    assert "Insufficient balance (0.38 < 1.00 stake)" in auto["halted_reason"]
+
+
+def test_today_results_counts_live_settled_even_past_20_history_entries():
+    now_utc = datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc)  # 10:30 SAST
+    state = server.deepcopy(server.DEFAULT_STATE)
+    # 25 error rows after the live settled trades (would previously push them out of trade_history[:20])
+    history = [
+        {"timestamp": "2026-11-26T07:10:00Z", "type": "AUTO_ERROR", "symbol": "frxXAUUSD", "side": "SELL", "exposure": 1.1, "note": "rejected"}
+        for _ in range(25)
+    ]
+    history.extend(
+        [
+            {"timestamp": "2026-11-26T02:41:49Z", "type": "LIVE_SETTLED", "symbol": "frxXAUUSD", "side": "SELL", "exposure": 1.1, "note": "Contract 3919986799 settled -1.10."},
+            {"timestamp": "2026-11-26T05:15:00Z", "type": "LIVE_SETTLED", "symbol": "frxXAUUSD", "side": "BUY", "exposure": 1.0, "note": "Contract 3919986800 closed early (Trailing profit lock) for +0.65."},
+            {"timestamp": "2026-11-26T06:00:00Z", "type": "LIVE_SETTLED", "symbol": "frxAUDUSD", "side": "BUY", "exposure": 1.0, "note": "Contract 3919986801 closed early manually +0.25."},
+            # Previous day in SAST (2026-11-25 23:30 SAST = 21:30 UTC) — must NOT be counted
+            {"timestamp": "2026-11-25T21:30:00Z", "type": "LIVE_SETTLED", "symbol": "frxXAUUSD", "side": "SELL", "exposure": 0.5, "note": "Contract 111 settled +0.37."},
+        ]
+    )
+    state["trade_history"] = history
+    today = server.compute_today_results(state, broker_sync={}, now=now_utc)
+    assert today["date_sast"] == "2026-11-26"
+    assert today["closed"] == 3
+    assert today["live_closed"] == 3
+    assert today["wins"] == 2
+    assert today["losses"] == 1
+    assert today["gained"] == 0.90
+    assert today["lost"] == 1.10
+    assert today["net"] == -0.20
+
+
+def test_today_results_uses_deriv_profit_table_when_synced():
+    from app.deriv_service import normalize_profit_table_rows
+
+    now_utc = datetime(2026, 11, 26, 8, 30, tzinfo=timezone.utc)  # 10:30 SAST
+    today_epoch_win = int(datetime(2026, 11, 26, 6, 0, tzinfo=timezone.utc).timestamp())
+    today_epoch_loss = int(datetime(2026, 11, 26, 2, 41, tzinfo=timezone.utc).timestamp())
+    yesterday_epoch = int(datetime(2026, 11, 25, 20, 0, tzinfo=timezone.utc).timestamp())
+
+    rows = normalize_profit_table_rows(
+        [
+            {"contract_id": 1001, "buy_price": 1.0, "sell_price": 1.85, "sell_time": today_epoch_win, "shortcode": "MULTUP_FRXXAUUSD_1_100"},
+            {"contract_id": 1002, "buy_price": 1.1, "sell_price": 0.0, "sell_time": today_epoch_loss, "shortcode": "MULTDOWN_FRXXAUUSD_1.1_100"},
+            {"contract_id": 1000, "buy_price": 0.5, "sell_price": 0.87, "sell_time": yesterday_epoch, "shortcode": "CALL_FRXXAUUSD_0.5"},
+        ],
+        account_id="ROT92913033",
+        account_type="real",
+        currency="USD",
+    )
+    broker_sync = {
+        "profit_table_synced": True,
+        "account_mode_mismatch": False,
+        "account_id": "ROT92913033",
+        "account_type": "real",
+        "currency": "USD",
+        "recent_closed_trades": rows,
+    }
+    state = server.deepcopy(server.DEFAULT_STATE)
+    today = server.compute_today_results(state, broker_sync=broker_sync, now=now_utc)
+    assert today["source"] == "deriv_live"
+    assert today["account_id"] == "ROT92913033"
+    assert today["closed"] == 2
+    assert today["wins"] == 1
+    assert today["losses"] == 1
+    assert today["gained"] == 0.85
+    assert today["lost"] == 1.10
+    assert today["net"] == -0.25

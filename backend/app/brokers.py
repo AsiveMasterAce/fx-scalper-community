@@ -117,6 +117,21 @@ class DerivBroker(LiveBroker):
                 contract_type = "MULTUP" if side == "BUY" else "MULTDOWN"
             else:
                 contract_type = "CALL" if side == "BUY" else "PUT"
+            stop_loss = None
+            take_profit = None
+            if contract_type in {"MULTUP", "MULTDOWN"}:
+                if options.get("stop_loss") is not None:
+                    stop_loss = float(options["stop_loss"])
+                elif self.settings.get("active_exit_enabled", False):
+                    sl_pct = float(self.settings.get("early_stop_loss_pct") or 0.0)
+                    if 0.0 < sl_pct < 100.0:
+                        stop_loss = round(float(amount) * (sl_pct / 100.0), 2)
+                if options.get("take_profit") is not None:
+                    take_profit = float(options["take_profit"])
+                elif self.settings.get("active_exit_enabled", False):
+                    tp_pct = float(self.settings.get("early_take_profit_pct") or 0.0)
+                    if tp_pct > 0.0:
+                        take_profit = round(float(amount) * (tp_pct / 100.0), 2)
             proposal = self.client.propose(
                 symbol=symbol,
                 contract_type=contract_type,
@@ -125,6 +140,8 @@ class DerivBroker(LiveBroker):
                 duration_unit=str(options.get("duration_unit") or self.settings.get("live_trade_duration_unit", "t")),
                 currency=str(options.get("currency") or self.settings.get("live_trade_currency", "USD")),
                 multiplier=int(options.get("multiplier") or self.settings.get("deriv_multiplier", 100)),
+                stop_loss=stop_loss,
+                take_profit=take_profit,
             )
             proposal_id = str(proposal.get("id") or proposal.get("proposal_id") or "").strip()
             if not proposal_id:
@@ -152,6 +169,8 @@ class DerivBroker(LiveBroker):
             "ref": str(buy.get("contract_id") or buy.get("transaction_id") or ""),
             "price": float(buy.get("buy_price") or ask_price),
             "contract_type": contract_type,
+            "stop_loss": stop_loss,
+            "take_profit": take_profit,
             "account": account,
             "proposal": proposal,
             "buy": buy,
